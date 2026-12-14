@@ -23,13 +23,55 @@ def read_pdf_with_tables(file_path: str) -> dict:
                 result["tables"].append(table)
     return result
 
+def _extract_docx_text(doc: Document) -> str:
+    """Extract paragraphs, tables, and headers/footers from a DOCX Document."""
+    parts: List[str] = []
+
+    for section in doc.sections:
+        for container in (section.header, section.footer):
+            if container is None:
+                continue
+            for p in container.paragraphs:
+                if p.text.strip():
+                    parts.append(p.text.strip())
+            for table in container.tables:
+                for row in table.rows:
+                    row_text = " | ".join(cell.text.strip() for cell in row.cells if cell.text.strip())
+                    if row_text:
+                        parts.append(row_text)
+
+    for p in doc.paragraphs:
+        if p.text.strip():
+            parts.append(p.text)
+
+    for table in doc.tables:
+        for row in table.rows:
+            row_text = " | ".join(cell.text.strip() for cell in row.cells if cell.text.strip())
+            if row_text:
+                parts.append(row_text)
+
+    return "\n".join(parts)
+
+
+def _read_txt_with_fallback(file_path: str) -> str:
+    """Read a text file trying UTF-8 first, then cp1252/latin-1, then replace errors."""
+    for encoding in ("utf-8", "cp1252", "latin-1"):
+        try:
+            with open(file_path, "r", encoding=encoding) as f:
+                return f.read()
+        except UnicodeDecodeError:
+            continue
+    with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
 def read_docx(file_path: str) -> str:
     doc = Document(file_path)
-    return "\n".join([p.text for p in doc.paragraphs])
+    return _extract_docx_text(doc)
+
 
 def read_txt(file_path: str) -> str:
-    with open(file_path, "r", encoding="utf-8") as f:
-        return f.read()
+    return _read_txt_with_fallback(file_path)
     
 def process_uploaded_file(
     file_path: str,
@@ -63,12 +105,10 @@ def read_document_pages(file_path: str) -> List[dict]:
                 txt = page.extract_text() or ""
                 pages.append({"page_number": page_num, "text": txt.replace("\x00", "")})
     elif file_path.endswith(".docx"):
-        doc = Document(file_path)
-        full_txt = "\n".join([p.text for p in doc.paragraphs]).replace("\x00", "")
+        full_txt = read_docx(file_path).replace("\x00", "")
         pages.append({"page_number": 1, "text": full_txt})
     elif file_path.endswith(".txt"):
-        with open(file_path, "r", encoding="utf-8") as f:
-            full_txt = f.read().replace("\x00", "")
+        full_txt = read_txt(file_path).replace("\x00", "")
         pages.append({"page_number": 1, "text": full_txt})
     else:
         raise ValueError(f"Unsupported file format: {file_path}")

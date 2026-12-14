@@ -64,19 +64,28 @@ def test_clean_text_formatting_invariants(text: str):
     assert re.search(r'\s{2,}', cleaned) is None
     # No leading or trailing whitespace
     assert cleaned == cleaned.strip()
-    # No non-alphanumeric/non-whitespace characters
-    assert re.search(r'[^\w\s]', cleaned) is None
+    # No disallowed symbols (only alphanumeric, whitespace, and $, %, ., -)
+    assert re.search(r'[^\w\s$%.\-]', cleaned) is None
 
 
 # ----------------------------------------------------------------------
 # Property 5: Metadata Validation Soundness
 # ----------------------------------------------------------------------
 
-@given(data=st.dictionaries(keys=st.text(min_size=1, max_size=20), values=st.text(max_size=50)))
-def test_validate_contract_metadata_soundness_property(data: dict):
-    """Property: Metadata is valid if and only if 'name' and 'file_path' are present keys."""
-    expected = ("name" in data) and ("file_path" in data)
-    assert validate_contract_metadata(data) == expected
+@given(
+    name=st.text(min_size=1, max_size=50),
+    file_path=st.text(min_size=1, max_size=100),
+    extras=st.dictionaries(keys=st.text(min_size=1, max_size=20), values=st.text(max_size=50)),
+    missing_key=st.sampled_from(["name", "file_path"]),
+)
+def test_validate_contract_metadata_soundness_property(name: str, file_path: str, extras: dict, missing_key: str):
+    """Property: Valid metadata remains valid with extra keys, and becomes invalid if a required key is removed."""
+    valid = {**extras, "name": name, "file_path": file_path}
+    assert validate_contract_metadata(valid) is True
+
+    incomplete = dict(valid)
+    del incomplete[missing_key]
+    assert validate_contract_metadata(incomplete) is False
 
 
 # ----------------------------------------------------------------------
@@ -198,15 +207,20 @@ def test_bm25_sparse_scores_non_negative_invariant(query: str):
 
 @given(doc_text=st.text(min_size=10, max_size=500))
 def test_hierarchical_chunking_token_preservation_invariant(doc_text: str):
-    """Property: Hierarchical chunking must preserve non-whitespace tokens without loss."""
+    """Property: Hierarchical chunking must preserve all non-whitespace tokens without loss."""
     from src.backend.app.utils.helpers import hierarchical_chunk_document
 
-    chunks = hierarchical_chunk_document(doc_text, max_chunk_size=150)
+    max_chunk_size = 150
+    chunks = hierarchical_chunk_document(doc_text, max_chunk_size=max_chunk_size)
     if doc_text.strip():
         assert len(chunks) >= 1
+        for chunk in chunks:
+            assert chunk["text"].strip() != ""
         combined_chunks = " ".join([c["text"] for c in chunks])
-        # Ensure all alphanumeric words from original appear in combined output
-        words = [w for w in doc_text.split() if w.isalnum()]
-        for w in words:
-            assert w in combined_chunks
+        combined_no_space = "".join(c["text"] for c in chunks)
+        for token in doc_text.split():
+            if len(token) <= max_chunk_size:
+                assert token in combined_chunks
+            else:
+                assert token in combined_no_space
 

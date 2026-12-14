@@ -10,72 +10,97 @@ from src.backend.app.utils.db import get_db_connection, release_db_connection
 
 logger = logging.getLogger("docusage.worker")
 
+def _update_ingestion_status(cursor: Any, contract_id: Any, status: str) -> None:
+    cursor.execute(
+        "UPDATE contracts SET ingestion_status = %s WHERE id = %s",
+        (status, str(contract_id)),
+    )
+
+
 def ingest_contract_with_parents(contract_id: Any, file_path: str) -> int:
     """
     Updated ingestion with parent-child hierarchy.
-    - Stores parent documents (sections) in parent_documents table
-    - Stores child chunks (clauses) in clauses table with parent references
+    - Stores distinct parent documents (sections) in parent_documents table
+    - Stores smaller overlapping child chunks (clauses) in clauses table with parent references
+    - Idempotent on retry and updates contracts.ingestion_status
     """
-    base_dir = os.path.abspath("data/contracts")
-    target_path = os.path.abspath(file_path)
+    base_dir = os.path.realpath("data/contracts")
+    target_path = os.path.realpath(file_path)
     if not (target_path == base_dir or target_path.startswith(base_dir + os.sep)):
-        logger.error(f"Ingestion rejected: file path {file_path} is outside allowed contracts directory.")
-        return 0
+        logger.error(f"Ingestion rejected: file path {file_path} resolves outside allowed contracts directory.")
+        raise PermissionError(f"File path {file_path} is outside allowed contracts directory.")
 
+    conn = None
     try:
-        pages = read_document_pages(file_path)
-    except Exception as e:
-        logger.error(f"Failed to read document pages from {file_path}: {e}")
-        return 0
+        pages = read_document_pages(target_path)
 
-    parent_documents = []
-    child_chunks = []
+        parent_documents = []
+        parent_index_map = {}
+        child_chunks = []
 
-    for page in pages:
-        page_num = page.get("page_number", 1)
-        page_text = page.get("text", "")
-        if not page_text.strip():
-            continue
+        for page in pages:
+            page_num = page.get("page_number", 1)
+            page_text = page.get("text", "")
+            if not page_text.strip():
+                continue
 
-        page_chunks = hierarchical_chunk_document(page_text, max_chunk_size=512)
+            page_chunks = hierarchical_chunk_document(page_text, max_chunk_size=512, overlap=64)
 
-        for chk in page_chunks:
-            entities = {
-                "page_number": page_num,
-                "section_header": chk.get("section_header", "Document"),
-                "clause_type": chk.get("clause_type", "Clause")
-            }
+            for chk in page_chunks:
+                section_header = chk.get("section_header", "Document")
+                clause_type = chk.get("clause_type", "Clause")
+                parent_key = (page_num, chk.get("parent_index", 0))
 
-            parent_doc = {
-                "contract_id": str(contract_id),
-                "section_header": chk.get("section_header", "Document"),
-                "clause_type": "Section",
-                "text": chk["text"],
-                "page_number": page_num,
-                "metadata": entities
-            }
-            parent_documents.append(parent_doc)
+                if parent_key not in parent_index_map:
+                    parent_text = chk.get("parent_text", chk["text"])
+                    parent_entities = {
+                        "page_number": page_num,
+                        "section_header": section_header,
+                        "clause_type": "Section",
+                    }
+                    parent_index_map[parent_key] = len(parent_documents)
+                    parent_documents.append({
+                        "contract_id": str(contract_id),
+                        "section_header": section_header,
+                        "clause_type": "Section",
+                        "text": parent_text,
+                        "page_number": page_num,
+                        "metadata": parent_entities,
+                    })
 
-            child_chunk = {
-                "contract_id": str(contract_id),
-                "text": chk["text"],
-                "clause_type": chk.get("clause_type", "Clause"),
-                "entities": entities
-            }
-            child_chunks.append(child_chunk)
+                entities = {
+                    "page_number": page_num,
+                    "section_header": section_header,
+                    "clause_type": clause_type,
+                }
+                child_chunks.append({
+                    "contract_id": str(contract_id),
+                    "text": chk["text"],
+                    "clause_type": clause_type,
+                    "entities": entities,
+                    "parent_doc_idx": parent_index_map[parent_key],
+                })
 
-    if not child_chunks:
-        return 0
+        if not child_chunks:
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            _update_ingestion_status(cursor, contract_id, "completed")
+            conn.commit()
+            cursor.close()
+            return 0
 
-    parent_texts = [p["text"] for p in parent_documents]
-    parent_embeddings = generate_embeddings(parent_texts)
+        parent_texts = [p["text"] for p in parent_documents]
+        parent_embeddings = generate_embeddings(parent_texts)
 
-    child_texts = [c["text"] for c in child_chunks]
-    child_embeddings = generate_embeddings(child_texts)
+        child_texts = [c["text"] for c in child_chunks]
+        child_embeddings = generate_embeddings(child_texts)
 
-    conn = get_db_connection()
-    try:
+        conn = get_db_connection()
         cursor = conn.cursor()
+
+        # Idempotent retry: clear prior ingestion artifacts for this contract inside the transaction
+        cursor.execute("DELETE FROM clauses WHERE contract_id = %s", (str(contract_id),))
+        cursor.execute("DELETE FROM parent_documents WHERE contract_id = %s", (str(contract_id),))
 
         parent_ids = []
         for parent, emb in zip(parent_documents, parent_embeddings):
@@ -92,15 +117,14 @@ def ingest_contract_with_parents(contract_id: Any, file_path: str) -> int:
                     parent["clause_type"],
                     parent["text"],
                     str(emb),
-                    json.dumps(parent["metadata"])
-                )
+                    json.dumps(parent["metadata"]),
+                ),
             )
             parent_id = cursor.fetchone()[0]
             parent_ids.append(parent_id)
 
-        for i, (child, emb) in enumerate(zip(child_chunks, child_embeddings)):
-            parent_id = parent_ids[min(i, len(parent_ids) - 1)]
-
+        for child, emb in zip(child_chunks, child_embeddings):
+            parent_id = parent_ids[child["parent_doc_idx"]]
             cursor.execute(
                 """
                 INSERT INTO clauses
@@ -113,15 +137,31 @@ def ingest_contract_with_parents(contract_id: Any, file_path: str) -> int:
                     child["clause_type"],
                     json.dumps(child["entities"]),
                     str(emb),
-                    str(parent_id)
-                )
+                    str(parent_id),
+                ),
             )
 
+        _update_ingestion_status(cursor, contract_id, "completed")
         conn.commit()
         cursor.close()
         return len(child_chunks)
+    except Exception as e:
+        logger.error(f"Ingestion failed for contract {contract_id}: {e}")
+        try:
+            if conn is None:
+                conn = get_db_connection()
+            else:
+                conn.rollback()
+            err_cursor = conn.cursor()
+            _update_ingestion_status(err_cursor, contract_id, "failed")
+            conn.commit()
+            err_cursor.close()
+        except Exception as status_err:
+            logger.error(f"Failed to update ingestion_status='failed' for {contract_id}: {status_err}")
+        raise
     finally:
-        release_db_connection(conn)
+        if conn is not None:
+            release_db_connection(conn)
 
 @celery_app.task
 def ingest_contract_task(contract_id: Any, file_path: str) -> int:

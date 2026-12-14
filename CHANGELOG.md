@@ -9,6 +9,26 @@ and this project adheres to Semantic Versioning.
 
 ---
 
+## [Unreleased] - 2026-12-15 00:56:00 UTC+05:30
+
+### Added
+- **Phase 1C — File Processing, Chunking & Celery Worker Reliability**:
+  - Added unit tests in `backend/tests/test_worker_ingestion.py` covering DOCX table/header/footer extraction, non-UTF-8 `.txt` decoding, hierarchical parent/child chunking with overlap, symlink traversal rejection, idempotent ingestion retries, ingestion status updates, and Celery worker reliability settings.
+
+### Changed
+- Configured `celery_app` with `task_acks_late=True`, `task_reject_on_worker_lost=True`, `task_soft_time_limit=300`, and `task_time_limit=600`.
+- Updated `backend/tests/test_properties.py` so `test_validate_contract_metadata_soundness_property` checks behavioral invariants without duplicating implementation logic, `test_clean_text_formatting_invariants` allows preserved financial symbols, and `test_hierarchical_chunking_token_preservation_invariant` checks all non-whitespace tokens.
+
+### Fixed
+- `file_processing.py`: Extracted DOCX tables and headers/footers alongside paragraphs, and added `utf-8` -> `cp1252` -> `latin-1` -> `errors="replace"` fallback for `.txt` files.
+- `helpers.py`: Preserved `$`, `%`, `.`, `-` in `clean_text`; applied `overlap` in `chunk_text` and `hierarchical_chunk_document`; attached distinct `parent_text` / `parent_index` metadata so large sections split into smaller overlapping child chunks without 1:1 duplication.
+- `worker/tasks.py`: Made `ingest_contract_with_parents` idempotent on retry (deleting prior `clauses` and `parent_documents` in-transaction), stored distinct parent sections vs. child clauses, and updated `contracts.ingestion_status` to `'completed'` on success or `'failed'` (with rollback and re-raise) on error.
+
+### Security
+- `worker/tasks.py`: Enforced `os.path.realpath` containment checks against `data/contracts/` to reject symlink traversal outside the allowed directory with `PermissionError`.
+
+---
+
 ## [Unreleased] - 2026-12-15 00:55:00 UTC+05:30
 
 ### Added
