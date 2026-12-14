@@ -9,6 +9,20 @@ and this project adheres to Semantic Versioning.
 
 ---
 
+## [Unreleased] - 2026-12-15 00:58:00 UTC+05:30
+
+### Security
+- **Phase 1B — Config, Secrets, Crypto & SSRF Hardening**:
+  - Centralized `docusage_env`, `jwt_secret`, `secret_key`, `enable_dev_otp`, `cors_origins`, and `ollama_base_url` in `Settings`, failing closed when secrets are unset outside `development`/`test`.
+  - Upgraded Fernet key derivation in `get_fernet_cipher()` to HKDF-SHA256 to preserve full entropy for secrets >32 bytes, and raised `CredentialDecryptionError` on invalid/tampered ciphertext in `decrypt_api_key()`.
+  - Hardened `is_safe_ollama_url()` against SSRF (DNS resolution, IPv4-mapped IPv6 unwrapping, RFC 1918/loopback/link-local/multicast/reserved/unspecified blocking, URL credential rejection), disabled HTTP redirects in `fetch_ollama_tags()`, and enforced URL validation on both `GET /settings/ollama/models` and `POST /settings/`.
+
+### Fixed
+- Validated provider IDs in `save_provider_setting()`, allowed clearing stored API keys when `api_key == ""`, mapped `ValueError` to HTTP 400 in `routes/settings.py`, and prevented raw exception leakage on HTTP 500 responses.
+- Added 4 `/tdd` vertical-slice tests in `backend/tests/test_security_and_settings.py` (10/10 passing).
+
+---
+
 ## [Unreleased] - 2026-12-15 00:56:00 UTC+05:30
 
 ### Added

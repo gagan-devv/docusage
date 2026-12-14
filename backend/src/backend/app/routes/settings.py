@@ -1,3 +1,4 @@
+import logging
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
@@ -13,6 +14,7 @@ from src.backend.app.routes.auth import get_current_user, require_admin
 from src.backend.app.services.rbac import CurrentUser
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 class ProviderSettingRequest(BaseModel):
     provider: str
@@ -27,7 +29,7 @@ async def get_providers(user: CurrentUser = Depends(get_current_user)):
 
 @router.get("/ollama/models")
 async def get_ollama_models(url: Optional[str] = None, admin: CurrentUser = Depends(require_admin)):
-    if url and not is_safe_ollama_url(url):
+    if url is not None and not is_safe_ollama_url(url):
         raise HTTPException(status_code=400, detail="Disallowed Ollama base URL host or scheme")
     tags = await fetch_ollama_tags(url)
     return {
@@ -42,7 +44,7 @@ async def read_active_settings(user: CurrentUser = Depends(get_current_user)):
 
 @router.post("/")
 async def update_settings(payload: ProviderSettingRequest, admin: CurrentUser = Depends(require_admin)):
-    if payload.ollama_base_url and not is_safe_ollama_url(payload.ollama_base_url):
+    if payload.ollama_base_url is not None and not is_safe_ollama_url(payload.ollama_base_url):
         raise HTTPException(status_code=400, detail="Disallowed Ollama base URL host or scheme")
     try:
         updated = await save_provider_setting(
@@ -53,5 +55,8 @@ async def update_settings(payload: ProviderSettingRequest, admin: CurrentUser = 
             ollama_base_url=payload.ollama_base_url,
         )
         return updated
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        logger.exception("Failed to save provider settings")
+        raise HTTPException(status_code=500, detail="Failed to save provider settings")

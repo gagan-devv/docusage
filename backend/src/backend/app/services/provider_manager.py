@@ -1,7 +1,9 @@
-import os
-import json
+import ipaddress
+import socket
 import httpx
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Union
+from urllib.parse import urlparse
+from src.backend.app.config import settings
 from src.backend.app.utils.db import get_db_connection, release_db_connection
 from src.backend.app.utils.security import encrypt_api_key, decrypt_api_key, mask_api_key
 
@@ -43,37 +45,74 @@ SUPPORTED_PROVIDERS = [
     },
 ]
 
-import ipaddress
-from urllib.parse import urlparse
+_ALLOWED_PROVIDER_IDS = {p["id"] for p in SUPPORTED_PROVIDERS}
+
+
+def _is_blocked_ip(ip: Union[ipaddress.IPv4Address, ipaddress.IPv6Address]) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _matches_configured_ollama(hostname: str, port: int) -> bool:
+    configured_raw = (settings.ollama_base_url or "http://localhost:11434").strip()
+    configured = urlparse(configured_raw)
+    configured_host = (configured.hostname or "").lower().strip().rstrip(".")
+    if not configured_host:
+        return False
+    configured_port = configured.port or (443 if configured.scheme == "https" else 80)
+    return hostname == configured_host and port == configured_port
+
 
 def is_safe_ollama_url(url: str) -> bool:
+    if not url or not isinstance(url, str):
+        return False
     try:
-        parsed = urlparse(url)
+        parsed = urlparse(url.strip())
         if parsed.scheme not in ("http", "https"):
             return False
-        hostname = (parsed.hostname or "").lower().strip()
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        hostname = (parsed.hostname or "").lower().strip().rstrip(".")
         if not hostname:
             return False
-        if hostname in ("localhost", "host.docker.internal", "127.0.0.1", "::1"):
-            return True
         if hostname in ("metadata.google.internal", "instance-data"):
             return False
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        if _matches_configured_ollama(hostname, port):
+            return True
         try:
             ip = ipaddress.ip_address(hostname)
-            if ip.is_link_local or ip.is_multicast or ip.is_reserved or str(ip) == "169.254.169.254":
-                return False
-            return True
+            return not _is_blocked_ip(ip)
         except ValueError:
-            return True
+            pass
+
+        addr_info = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        if not addr_info:
+            return False
+        for entry in addr_info:
+            ip_str = entry[4][0].split("%")[0]
+            ip = ipaddress.ip_address(ip_str)
+            if _is_blocked_ip(ip):
+                return False
+        return True
     except Exception:
         return False
 
+
 def get_ollama_base_url() -> str:
-    # ponytail: check env first, fallback to host.docker.internal if in container
-    env_url = os.getenv("OLLAMA_BASE_URL")
-    if env_url and is_safe_ollama_url(env_url):
-        return env_url
+    configured_url = (settings.ollama_base_url or "").strip()
+    if configured_url and is_safe_ollama_url(configured_url):
+        return configured_url
     return "http://localhost:11434"
+
 
 async def fetch_ollama_tags(base_url: Optional[str] = None) -> List[Dict[str, Any]]:
     raw_base = (base_url or get_ollama_base_url()).strip()
@@ -87,7 +126,7 @@ async def fetch_ollama_tags(base_url: Optional[str] = None) -> List[Dict[str, An
 
     for target_url in urls_to_try:
         try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
+            async with httpx.AsyncClient(timeout=3.0, follow_redirects=False) as client:
                 resp = await client.get(target_url)
                 if resp.status_code == 200:
                     data = resp.json()
@@ -104,6 +143,7 @@ async def fetch_ollama_tags(base_url: Optional[str] = None) -> List[Dict[str, An
             continue
     return []
 
+
 async def save_provider_setting(
     provider: str,
     selected_llm: str,
@@ -111,24 +151,35 @@ async def save_provider_setting(
     api_key: Optional[str] = None,
     ollama_base_url: Optional[str] = None,
 ) -> Dict[str, Any]:
+    if provider not in _ALLOWED_PROVIDER_IDS:
+        raise ValueError(f"Unsupported provider: {provider}")
+    if ollama_base_url is not None and not is_safe_ollama_url(ollama_base_url):
+        raise ValueError("Disallowed Ollama base URL host or scheme")
+
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
-        encrypted = encrypt_api_key(api_key) if api_key else None
+        clear_key = api_key is not None and api_key.strip() == ""
+        encrypted = encrypt_api_key(api_key) if (api_key is not None and not clear_key) else None
         target_ollama_url = ollama_base_url or get_ollama_base_url()
 
         # Deactivate previous active settings
         cursor.execute("UPDATE user_settings SET is_active = FALSE")
-        
+
+        if api_key is None:
+            on_conflict_key_sql = "COALESCE(EXCLUDED.encrypted_api_key, user_settings.encrypted_api_key)"
+        else:
+            on_conflict_key_sql = "EXCLUDED.encrypted_api_key"
+
         cursor.execute(
-            """
+            f"""
             INSERT INTO user_settings (provider, selected_llm, selected_embedding, encrypted_api_key, ollama_base_url, is_active, updated_at)
             VALUES (%s, %s, %s, %s, %s, TRUE, NOW())
             ON CONFLICT (provider) 
             DO UPDATE SET 
                 selected_llm = EXCLUDED.selected_llm,
                 selected_embedding = EXCLUDED.selected_embedding,
-                encrypted_api_key = COALESCE(EXCLUDED.encrypted_api_key, user_settings.encrypted_api_key),
+                encrypted_api_key = {on_conflict_key_sql},
                 ollama_base_url = EXCLUDED.ollama_base_url,
                 is_active = TRUE,
                 updated_at = NOW()

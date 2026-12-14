@@ -24,6 +24,15 @@ class Settings(BaseSettings):
     typesafe_api_key: SecretStr = Field(default=SecretStr(""), validation_alias="TYPESAFE_API_KEY")
     typesafe_base_url: str = Field(default="https://api.typesafe.ai/v1", validation_alias="TYPESAFE_BASE_URL")
     enable_jev_grader: bool = Field(default=True, validation_alias="ENABLE_JEV_GRADER")
+    docusage_env: str = Field(default="development", validation_alias="DOCUSAGE_ENV")
+    jwt_secret: SecretStr = Field(default=SecretStr(""), validation_alias="JWT_SECRET")
+    secret_key: SecretStr = Field(default=SecretStr(""), validation_alias="SECRET_KEY")
+    enable_dev_otp: bool = Field(default=False, validation_alias="ENABLE_DEV_OTP")
+    cors_origins: str = Field(
+        default="http://localhost:3000,http://127.0.0.1:3000",
+        validation_alias="CORS_ORIGINS",
+    )
+    ollama_base_url: str = Field(default="http://localhost:11434", validation_alias="OLLAMA_BASE_URL")
 
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),

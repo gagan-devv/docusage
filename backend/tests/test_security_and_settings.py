@@ -127,3 +127,197 @@ def test_ollama_ssrf_rejection():
     assert resp.status_code == 400
     assert "Disallowed Ollama base URL host" in resp.json()["detail"]
 
+
+def test_secrets_loaded_from_settings_fail_closed_outside_dev(monkeypatch):
+    import src.backend.app.config as config_mod
+    import src.backend.app.utils.security as sec_mod
+    import src.backend.app.utils.jwt as jwt_mod
+    from pydantic import SecretStr
+
+    # 1. Fail closed outside development/test when secret_key or jwt_secret is missing
+    for env_name in ("production", "staging"):
+        monkeypatch.setattr(config_mod.settings, "docusage_env", env_name)
+        monkeypatch.setattr(config_mod.settings, "secret_key", SecretStr(""))
+        monkeypatch.setattr(config_mod.settings, "jwt_secret", SecretStr(""))
+        monkeypatch.setattr(sec_mod, "_FERNET_INSTANCE", None)
+
+        with pytest.raises(RuntimeError):
+            sec_mod.get_fernet_cipher()
+        with pytest.raises(RuntimeError):
+            jwt_mod.create_access_token(
+                user_id="u1", email="u@example.com", org_id="o1", role="Associate", priority=30
+            )
+
+    # 2. HKDF preserves entropy beyond 32 bytes (two >32-byte secrets with identical 32-byte prefix produce distinct ciphers)
+    prefix_32 = "a" * 32
+    monkeypatch.setattr(config_mod.settings, "docusage_env", "production")
+    monkeypatch.setattr(config_mod.settings, "secret_key", SecretStr(prefix_32 + "-suffix-one"))
+    monkeypatch.setattr(sec_mod, "_FERNET_INSTANCE", None)
+    ct1 = sec_mod.encrypt_api_key("sk-test-entropy-check")
+
+    monkeypatch.setattr(config_mod.settings, "secret_key", SecretStr(prefix_32 + "-suffix-two"))
+    monkeypatch.setattr(sec_mod, "_FERNET_INSTANCE", None)
+    with pytest.raises(sec_mod.CredentialDecryptionError):
+        sec_mod.decrypt_api_key(ct1)
+
+
+def test_decrypt_api_key_raises_on_tampered_ciphertext():
+    from src.backend.app.utils.security import CredentialDecryptionError
+
+    encrypted = encrypt_api_key("sk-valid-key-123456")
+    # Tamper with ciphertext
+    tampered = encrypted[:-4] + ("AAAA" if encrypted[-4:] != "AAAA" else "BBBB")
+    with pytest.raises(CredentialDecryptionError):
+        decrypt_api_key(tampered)
+
+    with pytest.raises(CredentialDecryptionError):
+        decrypt_api_key("not-a-valid-fernet-token")
+
+
+def test_ssrf_blocks_rfc1918_dns_rebind_and_ipv4_mapped_ipv6(monkeypatch):
+    import socket
+    from src.backend.app.services.provider_manager import is_safe_ollama_url
+
+    # RFC1918, loopback (non-configured port), link-local, multicast, unspecified, credentials in URL
+    blocked_urls = [
+        "http://10.0.0.1:11434",
+        "http://172.16.0.10:11434",
+        "http://192.168.1.50:11434",
+        "http://127.0.0.1:8080",
+        "http://[::1]:8080",
+        "http://[::ffff:127.0.0.1]:11434",
+        "http://[::ffff:169.254.169.254]/latest/meta-data",
+        "http://[::ffff:10.0.0.1]:11434",
+        "http://0.0.0.0:11434",
+        "http://user:pass@ollama.example.com:11434",
+        "file:///etc/passwd",
+    ]
+    for bad_url in blocked_urls:
+        assert is_safe_ollama_url(bad_url) is False, f"Expected {bad_url} to be blocked"
+
+    # Configured settings.ollama_base_url host/port is allowed
+    assert is_safe_ollama_url("http://localhost:11434") is True
+
+    # DNS rebinding: hostname resolves to RFC1918 IP -> must be blocked
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.100.5", 11434))
+        ],
+    )
+    assert is_safe_ollama_url("http://rebind.attacker.example:11434") is False
+
+    # Public DNS IP -> allowed
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 11434))
+        ],
+    )
+    assert is_safe_ollama_url("http://ollama.public.example:11434") is True
+
+    # Endpoint enforcement on GET /settings/ollama/models
+    resp_get = client.get(
+        "/settings/ollama/models?url=http://[::ffff:10.0.0.1]:11434",
+        headers=ADMIN_HEADERS,
+    )
+    assert resp_get.status_code == 400
+
+    # Endpoint enforcement on POST /settings/
+    resp_post = client.post(
+        "/settings/",
+        json={
+            "provider": "ollama",
+            "selected_llm": "llama3.2",
+            "selected_embedding": "nomic-embed-text",
+            "ollama_base_url": "http://192.168.1.50:11434",
+        },
+        headers=ADMIN_HEADERS,
+    )
+    assert resp_post.status_code == 400
+
+
+@pytest.mark.anyio
+async def test_save_provider_setting_validates_provider_and_allows_clearing_key(monkeypatch):
+    from unittest.mock import MagicMock
+    from datetime import datetime, timezone
+    import src.backend.app.services.provider_manager as pm_mod
+
+    # 1. Unknown provider raises ValueError
+    with pytest.raises(ValueError, match="Unsupported provider"):
+        await pm_mod.save_provider_setting(
+            provider="unknown_provider",
+            selected_llm="gpt-4o",
+            selected_embedding="text-embedding-3-small",
+            api_key="sk-123",
+        )
+
+    # 2. Clearing stored key when api_key == "" must NOT use COALESCE to keep old key
+    executed_queries = []
+    mock_cursor = MagicMock()
+
+    def fake_execute(sql, params=None):
+        executed_queries.append((sql, params))
+
+    mock_cursor.execute.side_effect = fake_execute
+    mock_cursor.fetchone.return_value = (
+        1,
+        "openai",
+        "gpt-4o",
+        "text-embedding-3-small",
+        None,
+        "http://localhost:11434",
+        True,
+        datetime.now(timezone.utc),
+    )
+    mock_conn = MagicMock()
+    mock_conn.cursor.return_value = mock_cursor
+
+    monkeypatch.setattr(pm_mod, "get_db_connection", lambda: mock_conn)
+    monkeypatch.setattr(pm_mod, "release_db_connection", lambda conn: None)
+
+    result = await pm_mod.save_provider_setting(
+        provider="openai",
+        selected_llm="gpt-4o",
+        selected_embedding="text-embedding-3-small",
+        api_key="",
+    )
+    assert result["has_api_key"] is False
+    assert result["api_key_masked"] == ""
+
+    insert_sql, insert_params = executed_queries[1]
+    assert "COALESCE" not in insert_sql
+    assert insert_params[3] is None
+
+    # 3. POST /settings/ maps ValueError to 400 and never leaks raw str(e) on 500
+    resp_invalid = client.post(
+        "/settings/",
+        json={
+            "provider": "nonexistent",
+            "selected_llm": "x",
+            "selected_embedding": "y",
+        },
+        headers=ADMIN_HEADERS,
+    )
+    assert resp_invalid.status_code == 400
+
+    with patch(
+        "src.backend.app.routes.settings.save_provider_setting",
+        new_callable=AsyncMock,
+        side_effect=RuntimeError("sensitive internal db connection string"),
+    ):
+        resp_500 = client.post(
+            "/settings/",
+            json={
+                "provider": "openai",
+                "selected_llm": "gpt-4o",
+                "selected_embedding": "text-embedding-3-small",
+            },
+            headers=ADMIN_HEADERS,
+        )
+        assert resp_500.status_code == 500
+        assert "sensitive internal db connection string" not in resp_500.json()["detail"]
+
+
