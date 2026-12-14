@@ -9,6 +9,22 @@ and this project adheres to Semantic Versioning.
 
 ---
 
+## [Unreleased] - 2026-12-15 01:04:00 UTC+05:30
+
+### Security
+- **Phase 2C — Contracts CRUD, Upload & Policies Tenant Isolation**:
+  - Enforced fail-closed tenant and user identity checks in `list_contracts`, removed `created_by_user_id IS NULL` exposure to non-admins, and scoped seniority subqueries by `m.org_id = c.org_id`.
+  - Enforced contract ownership / RBAC checks on `GET /contracts/tasks/{task_id}` and scoped all policies CRUD (`create`, `get`, `list`, `update`, `delete`) and default policy seeding by `org_id`.
+  - Added streamed `MAX_UPLOAD_SIZE` enforcement with partial-file cleanup, `<= 255`-char filename truncation, and path-confined file deletion on `DELETE /contracts/{id}`.
+
+### Fixed
+- Prevented `CardinalityViolation` 500s for multi-org users in `list_contracts`.
+- Persisted `task_id` and `ingestion_status` during contract upload and failed closed with HTTP 503 when both Celery enqueue and sync fallback fail.
+- Validated `PolicyCreate.rules` (`name`, `query`, `threshold` in `[0.0, 1.0]`) and `GET /contracts/` pagination bounds (`skip >= 0`, `1 <= limit <= 100`).
+- Added 3 `/tdd` vertical-slice tests in `backend/tests/test_policies_and_contracts.py` (12/12 passing).
+
+---
+
 ## [Unreleased] - 2026-12-15 01:02:00 UTC+05:30
 
 ### Security

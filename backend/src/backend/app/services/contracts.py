@@ -1,18 +1,36 @@
 import json
-import psycopg2
+from pathlib import Path
 from typing import Optional
-from src.backend.app.config import settings
 from src.backend.app.utils.db import get_db_connection, release_db_connection
 from src.backend.app.models.contracts import ContractResponse, EvalResponse
 
+
+def _row_to_contract(row) -> ContractResponse:
+    raw_meta = row[3]
+    parsed_meta = raw_meta if isinstance(raw_meta, dict) else json.loads(raw_meta) if raw_meta else {}
+    ingestion_status = row[5] if len(row) > 5 and row[5] else "pending"
+    task_id = row[6] if len(row) > 6 else None
+    return ContractResponse(
+        id=str(row[0]),
+        name=row[1],
+        file_path=row[2],
+        metadata=parsed_meta,
+        created_at=row[4],
+        ingestion_status=ingestion_status,
+        task_id=task_id,
+    )
+
+
 async def save_contract(
-    name: str, 
-    file_path: str, 
-    metadata: dict, 
+    name: str,
+    file_path: str,
+    metadata: dict,
     contract_id: Optional[str] = None,
     org_id: Optional[str] = None,
     created_by_user_id: Optional[str] = None,
     access_scope: str = "seniority",
+    ingestion_status: str = "pending",
+    task_id: Optional[str] = None,
 ) -> ContractResponse:
     conn = get_db_connection()
     try:
@@ -20,37 +38,47 @@ async def save_contract(
         if contract_id:
             cursor.execute(
                 """
-                INSERT INTO contracts (id, name, file_path, metadata, org_id, created_by_user_id, access_scope) 
-                VALUES (%s, %s, %s, %s, %s, %s, %s) 
-                RETURNING id, name, file_path, metadata, created_at
+                INSERT INTO contracts (id, name, file_path, metadata, org_id, created_by_user_id, access_scope, ingestion_status, task_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id, name, file_path, metadata, created_at, ingestion_status, task_id
                 """,
-                (contract_id, name, file_path, json.dumps(metadata), org_id, created_by_user_id, access_scope)
+                (contract_id, name, file_path, json.dumps(metadata), org_id, created_by_user_id, access_scope, ingestion_status, task_id)
             )
         else:
             cursor.execute(
                 """
-                INSERT INTO contracts (name, file_path, metadata, org_id, created_by_user_id, access_scope) 
-                VALUES (%s, %s, %s, %s, %s, %s) 
-                RETURNING id, name, file_path, metadata, created_at
+                INSERT INTO contracts (name, file_path, metadata, org_id, created_by_user_id, access_scope, ingestion_status, task_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id, name, file_path, metadata, created_at, ingestion_status, task_id
                 """,
-                (name, file_path, json.dumps(metadata), org_id, created_by_user_id, access_scope)
+                (name, file_path, json.dumps(metadata), org_id, created_by_user_id, access_scope, ingestion_status, task_id)
             )
         contract = cursor.fetchone()
         conn.commit()
         cursor.close()
-
-        raw_meta = contract[3]
-        parsed_meta = raw_meta if isinstance(raw_meta, dict) else json.loads(raw_meta) if raw_meta else {}
-
-        return ContractResponse(
-            id=str(contract[0]),
-            name=contract[1],
-            file_path=contract[2],
-            metadata=parsed_meta,
-            created_at=contract[4]
-        )
+        return _row_to_contract(contract)
     finally:
         release_db_connection(conn)
+
+
+async def update_contract_ingestion_state(
+    contract_id: str,
+    ingestion_status: str,
+    task_id: Optional[str] = None,
+) -> None:
+    """Persist ingestion_status and task_id for a contract."""
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE contracts SET ingestion_status = %s, task_id = %s WHERE id = %s",
+            (ingestion_status, task_id, str(contract_id)),
+        )
+        conn.commit()
+        cursor.close()
+    finally:
+        release_db_connection(conn)
+
 
 async def get_contract(contract_id: str) -> Optional[ContractResponse]:
     try:
@@ -62,91 +90,102 @@ async def get_contract(contract_id: str) -> Optional[ContractResponse]:
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT id, name, file_path, metadata, created_at FROM contracts WHERE id = %s", (valid_uuid,))
+        cursor.execute(
+            "SELECT id, name, file_path, metadata, created_at, ingestion_status, task_id FROM contracts WHERE id = %s",
+            (valid_uuid,)
+        )
         contract = cursor.fetchone()
         cursor.close()
-
-        if contract:
-            raw_meta = contract[3]
-            parsed_meta = raw_meta if isinstance(raw_meta, dict) else json.loads(raw_meta) if raw_meta else {}
-            return ContractResponse(
-                id=str(contract[0]),
-                name=contract[1],
-                file_path=contract[2],
-                metadata=parsed_meta,
-                created_at=contract[4]
-            )
-        return None
+        return _row_to_contract(contract) if contract else None
     finally:
         release_db_connection(conn)
 
+
+async def get_contract_by_task_id(task_id: str) -> Optional[ContractResponse]:
+    """Look up a contract by its Celery task_id."""
+    if not task_id:
+        return None
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, name, file_path, metadata, created_at, ingestion_status, task_id FROM contracts WHERE task_id = %s",
+            (task_id,)
+        )
+        row = cursor.fetchone()
+        cursor.close()
+        return _row_to_contract(row) if row else None
+    finally:
+        release_db_connection(conn)
+
+
 async def list_contracts(
-    skip: int = 0, 
+    skip: int = 0,
     limit: int = 50,
     user_id: Optional[str] = None,
     is_admin: bool = False,
     org_id: Optional[str] = None,
 ) -> list[ContractResponse]:
+    # Fail closed if tenant or user identity is missing
+    if not org_id or not user_id:
+        return []
+
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
-        if not user_id or is_admin:
-            if org_id:
-                cursor.execute(
-                    "SELECT id, name, file_path, metadata, created_at FROM contracts WHERE org_id = %s ORDER BY created_at DESC LIMIT %s OFFSET %s",
-                    (str(org_id), limit, skip)
-                )
-            else:
-                cursor.execute(
-                    "SELECT id, name, file_path, metadata, created_at FROM contracts ORDER BY created_at DESC LIMIT %s OFFSET %s",
-                    (limit, skip)
-                )
+        if is_admin:
+            cursor.execute(
+                "SELECT id, name, file_path, metadata, created_at, ingestion_status, task_id "
+                "FROM contracts WHERE org_id = %s ORDER BY created_at DESC LIMIT %s OFFSET %s",
+                (str(org_id), limit, skip)
+            )
         else:
             # Hierarchical Seniority + Explicit Grants RBAC Query with Tenant Scoping
-            org_filter = "c.org_id = %s AND " if org_id else ""
-            query = f"""
-                SELECT c.id, c.name, c.file_path, c.metadata, c.created_at 
+            query = """
+                SELECT c.id, c.name, c.file_path, c.metadata, c.created_at, c.ingestion_status, c.task_id
                 FROM contracts c
-                WHERE {org_filter}(
+                WHERE c.org_id = %s AND (
                     c.created_by_user_id = %s
                     OR c.access_scope = 'org_wide'
-                    OR c.created_by_user_id IS NULL
                     OR EXISTS (
-                        SELECT 1 FROM contract_access_grants g 
-                        WHERE g.contract_id = c.id AND g.user_id = %s 
+                        SELECT 1 FROM contract_access_grants g
+                        WHERE g.contract_id = c.id AND g.user_id = %s
                         AND (g.expires_at IS NULL OR g.expires_at > NOW())
                     )
                     OR COALESCE((
                         SELECT COALESCE(m.custom_priority_override, r.priority)
                         FROM organization_members m
                         JOIN organization_roles r ON m.role_id = r.id
-                        WHERE m.user_id = %s
+                        WHERE m.user_id = %s AND m.org_id = c.org_id
                     ), 0) > COALESCE((
                         SELECT COALESCE(m2.custom_priority_override, r2.priority)
                         FROM organization_members m2
                         JOIN organization_roles r2 ON m2.role_id = r2.id
-                        WHERE m2.user_id = c.created_by_user_id
+                        WHERE m2.user_id = c.created_by_user_id AND m2.org_id = c.org_id
                     ), 0)
                 )
                 ORDER BY c.created_at DESC LIMIT %s OFFSET %s
             """
-            params = [str(org_id)] if org_id else []
-            params.extend([user_id, user_id, user_id, limit, skip])
-            cursor.execute(query, tuple(params))
+            cursor.execute(query, (str(org_id), user_id, user_id, user_id, limit, skip))
         rows = cursor.fetchall()
         cursor.close()
-        return [
-            ContractResponse(
-                id=str(r[0]),
-                name=r[1],
-                file_path=r[2],
-                metadata=r[3] if isinstance(r[3], dict) else json.loads(r[3]) if r[3] else {},
-                created_at=r[4]
-            )
-            for r in rows
-        ]
+        return [_row_to_contract(r) for r in rows]
     finally:
         release_db_connection(conn)
+
+
+def _safe_delete_contract_file(file_path: Optional[str]) -> None:
+    """Remove stored contract file only if it resolves within data/contracts/."""
+    if not file_path:
+        return
+    try:
+        contracts_dir = Path("data/contracts").resolve()
+        target = Path(file_path).resolve()
+        if target != contracts_dir and target.is_relative_to(contracts_dir) and target.is_file():
+            target.unlink(missing_ok=True)
+    except OSError:
+        pass
+
 
 async def delete_contract(contract_id: str) -> bool:
     try:
@@ -158,12 +197,18 @@ async def delete_contract(contract_id: str) -> bool:
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
+        cursor.execute("SELECT file_path FROM contracts WHERE id = %s", (valid_uuid,))
+        row = cursor.fetchone()
+        file_path = row[0] if row else None
+
         cursor.execute("DELETE FROM clauses WHERE contract_id = %s", (valid_uuid,))
         cursor.execute("DELETE FROM evals WHERE contract_id = %s", (valid_uuid,))
         cursor.execute("DELETE FROM contracts WHERE id = %s", (valid_uuid,))
         deleted = cursor.rowcount > 0
         conn.commit()
         cursor.close()
+        if deleted:
+            _safe_delete_contract_file(file_path)
         return deleted
     finally:
         release_db_connection(conn)

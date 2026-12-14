@@ -3,32 +3,72 @@ from typing import List, Optional, Dict, Any
 from src.backend.app.utils.db import get_db_connection, release_db_connection
 from src.backend.app.models.policies import PolicyResponse
 
-async def create_policy(name: str, rules: List[Dict[str, Any]]) -> PolicyResponse:
+def _row_to_policy(row) -> PolicyResponse:
+    rules = row[2] if isinstance(row[2], list) else json.loads(row[2]) if row[2] else []
+    org_id = str(row[3]) if len(row) > 3 and row[3] else None
+    return PolicyResponse(id=row[0], name=row[1], rules=rules, org_id=org_id)
+
+
+async def create_policy(
+    name: str,
+    rules: List[Dict[str, Any]],
+    org_id: Optional[str] = None,
+) -> PolicyResponse:
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
         cursor.execute(
-            "INSERT INTO policies (name, rules) VALUES (%s, %s) RETURNING id, name, rules",
-            (name, json.dumps(rules))
+            "INSERT INTO policies (org_id, name, rules) VALUES (%s, %s, %s) RETURNING id, name, rules, org_id",
+            (str(org_id) if org_id else None, name, json.dumps(rules)),
         )
         row = cursor.fetchone()
         conn.commit()
         cursor.close()
-        return PolicyResponse(id=row[0], name=row[1], rules=row[2] if isinstance(row[2], list) else json.loads(row[2]))
+        return _row_to_policy(row)
     finally:
         release_db_connection(conn)
 
-async def get_policy(policy_id: int) -> Optional[PolicyResponse]:
+
+async def get_policy(policy_id: int, org_id: Optional[str] = None) -> Optional[PolicyResponse]:
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT id, name, rules FROM policies WHERE id = %s", (policy_id,))
+        if org_id:
+            cursor.execute(
+                "SELECT id, name, rules, org_id FROM policies WHERE id = %s AND org_id = %s",
+                (policy_id, str(org_id)),
+            )
+        else:
+            cursor.execute(
+                "SELECT id, name, rules, org_id FROM policies WHERE id = %s",
+                (policy_id,),
+            )
         row = cursor.fetchone()
         cursor.close()
-        if not row:
-            return None
-        rules = row[2] if isinstance(row[2], list) else json.loads(row[2]) if row[2] else []
-        return PolicyResponse(id=row[0], name=row[1], rules=rules)
+        return _row_to_policy(row) if row else None
+    finally:
+        release_db_connection(conn)
+
+
+async def update_policy(
+    policy_id: int,
+    name: str,
+    rules: List[Dict[str, Any]],
+    org_id: Optional[str] = None,
+) -> Optional[PolicyResponse]:
+    if not org_id:
+        return None
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE policies SET name = %s, rules = %s WHERE id = %s AND org_id = %s RETURNING id, name, rules, org_id",
+            (name, json.dumps(rules), policy_id, str(org_id)),
+        )
+        row = cursor.fetchone()
+        conn.commit()
+        cursor.close()
+        return _row_to_policy(row) if row else None
     finally:
         release_db_connection(conn)
 
@@ -70,43 +110,51 @@ DEFAULT_POLICIES = [
 ]
 
 
-def ensure_default_policies_seeded(cursor):
-    """Seed all 4 enterprise policies if not already present."""
+def ensure_default_policies_seeded(cursor, org_id: Optional[str] = None):
+    """Idempotently seed all 4 enterprise policies for an organization."""
+    if not org_id:
+        return
     for p in DEFAULT_POLICIES:
-        cursor.execute("SELECT id FROM policies WHERE name = %s", (p["name"],))
-        if not cursor.fetchone():
-            cursor.execute(
-                "INSERT INTO policies (name, rules) VALUES (%s, %s)",
-                (p["name"], json.dumps(p["rules"]))
-            )
+        cursor.execute(
+            "INSERT INTO policies (org_id, name, rules) VALUES (%s, %s, %s) ON CONFLICT (org_id, name) DO NOTHING",
+            (str(org_id), p["name"], json.dumps(p["rules"])),
+        )
 
 
-async def list_policies(skip: int = 0, limit: int = 50) -> List[PolicyResponse]:
+async def list_policies(
+    skip: int = 0,
+    limit: int = 50,
+    org_id: Optional[str] = None,
+) -> List[PolicyResponse]:
+    if not org_id:
+        return []
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
-        ensure_default_policies_seeded(cursor)
+        ensure_default_policies_seeded(cursor, org_id=str(org_id))
         conn.commit()
 
         cursor.execute(
-            "SELECT id, name, rules FROM policies ORDER BY id LIMIT %s OFFSET %s",
-            (limit, skip)
+            "SELECT id, name, rules, org_id FROM policies WHERE org_id = %s ORDER BY id LIMIT %s OFFSET %s",
+            (str(org_id), limit, skip),
         )
         rows = cursor.fetchall()
         cursor.close()
-        results = []
-        for r in rows:
-            rules = r[2] if isinstance(r[2], list) else json.loads(r[2]) if r[2] else []
-            results.append(PolicyResponse(id=r[0], name=r[1], rules=rules))
-        return results
+        return [_row_to_policy(r) for r in rows]
     finally:
         release_db_connection(conn)
 
-async def delete_policy(policy_id: int) -> bool:
+
+async def delete_policy(policy_id: int, org_id: Optional[str] = None) -> bool:
+    if not org_id:
+        return False
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
-        cursor.execute("DELETE FROM policies WHERE id = %s", (policy_id,))
+        cursor.execute(
+            "DELETE FROM policies WHERE id = %s AND org_id = %s",
+            (policy_id, str(org_id)),
+        )
         deleted = cursor.rowcount > 0
         conn.commit()
         cursor.close()

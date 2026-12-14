@@ -7,6 +7,17 @@ from src.backend.app.utils.jwt import create_access_token
 
 client = TestClient(app)
 
+
+@pytest.fixture(autouse=True)
+def _mock_auth_user_active_db(monkeypatch):
+    """Stub auth.get_db_connection so get_current_user active-user check runs offline."""
+    fake_cursor = MagicMock()
+    fake_cursor.fetchone.return_value = (True,)
+    fake_conn = MagicMock()
+    fake_conn.cursor.return_value = fake_cursor
+    monkeypatch.setattr("src.backend.app.routes.auth.get_db_connection", lambda: fake_conn)
+    monkeypatch.setattr("src.backend.app.routes.auth.release_db_connection", lambda conn: None)
+
 ADMIN_TOKEN = create_access_token(
     user_id="00000000-0000-0000-0000-000000000001",
     email="admin@docusage.ai",
@@ -36,7 +47,7 @@ def test_policy_create_and_response_models():
         "name": "Standard Vendor Terms",
         "rules": [
             {"name": "governing_law", "query": "New York law"},
-            {"name": "liability", "threshold": 1.0}
+            {"name": "liability", "query": "limitation of liability", "threshold": 1.0}
         ]
     }
     policy_create = PolicyCreate(**policy_data)
@@ -179,9 +190,25 @@ def test_delete_contract_endpoint(mock_del, mock_access):
     assert resp404.status_code == 404
 
 
-def test_get_task_status_endpoint():
+@patch("src.backend.app.routes.auth.check_contract_access", new_callable=AsyncMock)
+@patch("src.backend.app.services.contracts.get_contract_by_task_id", new_callable=AsyncMock)
+def test_get_task_status_endpoint(mock_get_by_task, mock_access):
+    from src.backend.app.models.contracts import ContractResponse
+    from datetime import datetime, timezone
+
     # Unauthenticated rejected
     assert client.get("/contracts/tasks/dummy-task-id-12345").status_code == 401
+
+    mock_get_by_task.return_value = ContractResponse(
+        id="00000000-0000-0000-0000-000000000042",
+        name="MSA.pdf",
+        file_path="data/contracts/42.pdf",
+        metadata={},
+        created_at=datetime.now(timezone.utc),
+        task_id="dummy-task-id-12345",
+        ingestion_status="queued",
+    )
+    mock_access.return_value = True
 
     resp = client.get("/contracts/tasks/dummy-task-id-12345", headers=USER_HEADERS)
     assert resp.status_code == 200
@@ -231,3 +258,224 @@ def test_get_contract_evals_endpoint(mock_get_evals, mock_access):
     assert evals[0]["value"] == 0.95
     assert evals[1]["metric_name"] == "risk_score"
     assert evals[1]["value"] == 0.05
+
+
+
+# ----------------------------------------------------------------------
+# Workstream 2C TDD Vertical Slices
+# ----------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_list_contracts_multi_org_and_empty_org_fail_closed():
+    from src.backend.app.services.contracts import list_contracts
+
+    with patch("src.backend.app.services.contracts.get_db_connection") as mock_get_conn, \
+         patch("src.backend.app.services.contracts.release_db_connection"):
+        # Empty org_id or user_id must fail closed without querying DB
+        assert await list_contracts(user_id="u1", is_admin=False, org_id="") == []
+        assert await list_contracts(user_id="u1", is_admin=True, org_id=None) == []
+        assert await list_contracts(user_id="", is_admin=True, org_id="org-1") == []
+        assert await list_contracts(user_id=None, is_admin=False, org_id="org-1") == []
+        mock_get_conn.assert_not_called()
+
+        # Non-admin query must scope scalar subqueries by org_id and NOT expose created_by_user_id IS NULL
+        fake_cursor = MagicMock()
+        fake_cursor.fetchall.return_value = []
+        fake_conn = MagicMock()
+        fake_conn.cursor.return_value = fake_cursor
+        mock_get_conn.return_value = fake_conn
+
+        rows = await list_contracts(
+            skip=0,
+            limit=20,
+            user_id="00000000-0000-0000-0000-000000000002",
+            is_admin=False,
+            org_id="11111111-1111-1111-1111-111111111111",
+        )
+        assert rows == []
+        executed_sql = fake_cursor.execute.call_args[0][0]
+        assert "created_by_user_id IS NULL" not in executed_sql
+        assert "m.org_id = c.org_id" in executed_sql
+        assert "m2.org_id = c.org_id" in executed_sql
+
+
+@pytest.mark.asyncio
+async def test_upload_streams_size_limit_returns_task_id_and_fails_on_broker_and_local_error(tmp_path, monkeypatch):
+    import src.backend.app.routes.contracts as contracts_routes
+    from src.backend.app.models.contracts import ContractResponse
+    from src.backend.app.services.contracts import delete_contract
+    from datetime import datetime, timezone
+
+    # 1. Pagination validation on GET /contracts/
+    assert client.get("/contracts/?skip=-1", headers=USER_HEADERS).status_code == 422
+    assert client.get("/contracts/?limit=0", headers=USER_HEADERS).status_code == 422
+    assert client.get("/contracts/?limit=101", headers=USER_HEADERS).status_code == 422
+
+    # 2. Streamed MAX_UPLOAD_SIZE check cleans up partial file and returns 413
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(contracts_routes, "MAX_UPLOAD_SIZE", 1024)
+    oversized_bytes = b"A" * 2048
+    resp_413 = client.post(
+        "/contracts/upload",
+        headers=USER_HEADERS,
+        files={"file": ("big.pdf", oversized_bytes, "application/pdf")},
+    )
+    assert resp_413.status_code == 413
+    contracts_dir = tmp_path / "data" / "contracts"
+    if contracts_dir.exists():
+        assert list(contracts_dir.iterdir()) == []
+
+    # 3. Long filename truncated <= 255 chars and Celery task_id + ingestion_status returned
+    monkeypatch.setattr(contracts_routes, "MAX_UPLOAD_SIZE", 25 * 1024 * 1024)
+    captured_save = {}
+
+    async def fake_save_contract(**kwargs):
+        captured_save.update(kwargs)
+        return ContractResponse(
+            id=kwargs["contract_id"],
+            name=kwargs["name"],
+            file_path=kwargs["file_path"],
+            metadata=kwargs["metadata"],
+            created_at=datetime.now(timezone.utc),
+            ingestion_status=kwargs.get("ingestion_status", "pending"),
+            task_id=kwargs.get("task_id"),
+        )
+
+    mock_update_state = AsyncMock()
+    mock_async_result = MagicMock()
+    mock_async_result.id = "celery-task-xyz-999"
+
+    long_name = ("x" * 280) + ".pdf"
+    with patch("src.backend.app.routes.contracts.save_contract", side_effect=fake_save_contract), \
+         patch("src.backend.app.services.contracts.update_contract_ingestion_state", mock_update_state), \
+         patch("src.backend.worker.tasks.ingest_contract_task") as mock_task:
+        mock_task.delay.return_value = mock_async_result
+        resp_ok = client.post(
+            "/contracts/upload",
+            headers=USER_HEADERS,
+            files={"file": (long_name, b"hello pdf", "application/pdf")},
+        )
+
+    assert resp_ok.status_code == 200
+    assert len(captured_save["name"]) <= 255
+    assert captured_save["name"].endswith(".pdf")
+    body = resp_ok.json()
+    assert body["task_id"] == "celery-task-xyz-999"
+    assert body["ingestion_status"] == "queued"
+    mock_update_state.assert_awaited_once()
+
+    # 4. Both Celery broker AND local fallback failing -> fail closed 503
+    with patch("src.backend.app.routes.contracts.save_contract", side_effect=fake_save_contract), \
+         patch("src.backend.app.services.contracts.update_contract_ingestion_state", AsyncMock()), \
+         patch("src.backend.worker.tasks.ingest_contract_task") as mock_task, \
+         patch("src.backend.worker.tasks.ingest_contract", side_effect=RuntimeError("local parse failed")):
+        mock_task.delay.side_effect = ConnectionError("redis down")
+        resp_503 = client.post(
+            "/contracts/upload",
+            headers=USER_HEADERS,
+            files={"file": ("doc.pdf", b"hello pdf", "application/pdf")},
+        )
+    assert resp_503.status_code == 503
+
+    # 5. delete_contract removes file inside data/contracts/ (and refuses outside)
+    target_file = contracts_dir / "00000000-0000-0000-0000-000000000099.pdf"
+    target_file.parent.mkdir(parents=True, exist_ok=True)
+    target_file.write_bytes(b"contract bytes")
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("keep me")
+
+    fake_cursor = MagicMock()
+    fake_cursor.fetchone.return_value = ("data/contracts/00000000-0000-0000-0000-000000000099.pdf",)
+    fake_cursor.rowcount = 1
+    fake_conn = MagicMock()
+    fake_conn.cursor.return_value = fake_cursor
+
+    with patch("src.backend.app.services.contracts.get_db_connection", return_value=fake_conn), \
+         patch("src.backend.app.services.contracts.release_db_connection"):
+        deleted = await delete_contract("00000000-0000-0000-0000-000000000099")
+    assert deleted is True
+    assert not target_file.exists()
+
+    # Outside path must NOT be deleted
+    fake_cursor.fetchone.return_value = (str(outside_file),)
+    with patch("src.backend.app.services.contracts.get_db_connection", return_value=fake_conn), \
+         patch("src.backend.app.services.contracts.release_db_connection"):
+        deleted_out = await delete_contract("00000000-0000-0000-0000-000000000098")
+    assert deleted_out is True
+    assert outside_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_task_status_enforces_tenant_and_policies_are_org_scoped():
+    from pydantic import ValidationError
+    from src.backend.app.models.contracts import ContractResponse
+    from src.backend.app.services.policies import (
+        list_policies,
+        ensure_default_policies_seeded,
+        update_policy,
+    )
+    from datetime import datetime, timezone
+
+    # 1. Task status enforces contract existence & tenant ownership
+    with patch("src.backend.app.services.contracts.get_contract_by_task_id", new_callable=AsyncMock) as mock_by_task:
+        mock_by_task.return_value = None
+        assert client.get("/contracts/tasks/unknown-task", headers=USER_HEADERS).status_code == 404
+
+    with patch("src.backend.app.services.contracts.get_contract_by_task_id", new_callable=AsyncMock) as mock_by_task, \
+         patch("src.backend.app.routes.auth.check_contract_access", new_callable=AsyncMock) as mock_access:
+        mock_by_task.return_value = ContractResponse(
+            id="00000000-0000-0000-0000-000000000077",
+            name="OtherOrg.pdf",
+            file_path="data/contracts/77.pdf",
+            metadata={},
+            created_at=datetime.now(timezone.utc),
+            task_id="other-org-task",
+        )
+        mock_access.return_value = False
+        assert client.get("/contracts/tasks/other-org-task", headers=USER_HEADERS).status_code == 403
+
+    # 2. PolicyCreate rule validation
+    with pytest.raises(ValidationError):
+        PolicyCreate(name="Bad", rules=[{"name": "", "query": "valid", "threshold": 0.8}])
+    with pytest.raises(ValidationError):
+        PolicyCreate(name="Bad", rules=[{"name": "valid", "query": "  ", "threshold": 0.8}])
+    with pytest.raises(ValidationError):
+        PolicyCreate(name="Bad", rules=[{"name": "valid", "query": "valid", "threshold": 1.5}])
+    with pytest.raises(ValidationError):
+        PolicyCreate(name="Bad", rules=[{"name": "valid", "query": "valid", "threshold": -0.1}])
+
+    bad_payload = {"name": "Bad", "rules": [{"name": "r1", "query": "q1", "threshold": 2.0}]}
+    assert client.post("/policies/", json=bad_payload, headers=ADMIN_HEADERS).status_code == 422
+
+    # 3. Policies service org-scoping and idempotent seeding
+    with patch("src.backend.app.services.policies.get_db_connection") as mock_get_conn, \
+         patch("src.backend.app.services.policies.release_db_connection"):
+        assert await list_policies(org_id="") == []
+        assert await update_policy(1, "New", [], org_id="") is None
+        mock_get_conn.assert_not_called()
+
+        fake_cursor = MagicMock()
+        ensure_default_policies_seeded(fake_cursor, org_id="11111111-1111-1111-1111-111111111111")
+        assert fake_cursor.execute.call_count == 4
+        for call in fake_cursor.execute.call_args_list:
+            sql = call[0][0]
+            assert "ON CONFLICT (org_id, name) DO NOTHING" in sql
+
+    # 4. Policies routes pass user.org_id and support PUT /{policy_id}
+    with patch("src.backend.app.routes.policies.list_policies", new_callable=AsyncMock) as mock_list, \
+         patch("src.backend.app.routes.policies.update_policy", new_callable=AsyncMock) as mock_update:
+        mock_list.return_value = []
+        assert client.get("/policies/", headers=USER_HEADERS).status_code == 200
+        assert mock_list.call_args.kwargs["org_id"] == "11111111-1111-1111-1111-111111111111"
+
+        mock_update.return_value = PolicyResponse(
+            id=5,
+            name="Updated",
+            rules=[{"name": "r1", "query": "q1", "threshold": 0.9}],
+            org_id="11111111-1111-1111-1111-111111111111",
+        )
+        valid_payload = {"name": "Updated", "rules": [{"name": "r1", "query": "q1", "threshold": 0.9}]}
+        assert client.put("/policies/5", json=valid_payload, headers=USER_HEADERS).status_code == 403
+        resp_put = client.put("/policies/5", json=valid_payload, headers=ADMIN_HEADERS)
+        assert resp_put.status_code == 200
+        assert mock_update.call_args.kwargs["org_id"] == "11111111-1111-1111-1111-111111111111"

@@ -1,5 +1,5 @@
 from pydantic import BaseModel
-from typing import Dict, Any, Union
+from typing import Dict, Any, Union, Optional
 from datetime import datetime
 
 class ContractCreate(BaseModel):
@@ -13,6 +13,8 @@ class ContractResponse(BaseModel):
     file_path: str
     metadata: Dict[str, Any]
     created_at: datetime
+    ingestion_status: str = "pending"
+    task_id: Optional[str] = None
 
 class EvalResponse(BaseModel):
     id: int
