@@ -1,8 +1,9 @@
 import os
-import random
+import secrets
 import hashlib
 import uuid
 import json
+from urllib.parse import urlparse
 import bcrypt
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, Optional, Tuple, List
@@ -14,6 +15,32 @@ from src.backend.app.config import settings
 
 OTP_EXPIRE_MINUTES = 10
 MAX_OTP_ATTEMPTS = 5
+
+
+class EmailDeliveryError(Exception):
+    """Raised when OTP email delivery fails in a non-dev/non-test environment."""
+
+
+class RateLimitError(Exception):
+    """Raised when OTP requests exceed allowed rate or lockout thresholds."""
+
+
+def _validate_avatar_url(avatar_url: Optional[str]) -> Optional[str]:
+    if avatar_url is None:
+        return None
+    cleaned = avatar_url.strip()
+    if not cleaned:
+        return ""
+    if any(ord(ch) < 32 for ch in cleaned):
+        raise ValueError("Invalid avatar_url: control characters are not allowed.")
+    parsed = urlparse(cleaned)
+    if parsed.scheme:
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            raise ValueError("Invalid avatar_url: only http(s) URLs or safe relative paths are allowed.")
+        return cleaned
+    if cleaned.startswith("/") and not cleaned.startswith("//") and "\\" not in cleaned and ":" not in cleaned:
+        return cleaned
+    raise ValueError("Invalid avatar_url: only http(s) URLs or safe relative paths are allowed.")
 
 def hash_secret(secret: str) -> str:
     salt = bcrypt.gensalt()
@@ -30,7 +57,7 @@ def send_otp_email(to_email: str, otp_code: str, purpose: str = "login") -> Dict
     from_email = settings.resend_from_email or os.getenv("RESEND_FROM_EMAIL", "Docusage Security <onboarding@resend.dev>")
     
     if not api_key:
-        logger.info(f"[AUTH RESEND] No RESEND_API_KEY configured. Falling back to local logger. OTP: {otp_code}")
+        logger.info("[AUTH RESEND] No RESEND_API_KEY configured. Falling back to local logger.")
         return {"status": "logged", "provider": "local"}
 
     html_content = f"""
@@ -96,8 +123,8 @@ def send_otp_email(to_email: str, otp_code: str, purpose: str = "login") -> Dict
 
 async def request_email_otp(email: str, purpose: str = "login") -> Dict[str, Any]:
     email = email.lower().strip()
-    # Generate 6-digit numeric OTP
-    otp_code = f"{random.randint(100000, 999999)}"
+    # Generate 6-digit numeric OTP using CSPRNG
+    otp_code = f"{secrets.randbelow(900000) + 100000}"
     otp_hash = hash_secret(otp_code)
     now = datetime.now(timezone.utc)
     expires_at = now + timedelta(minutes=OTP_EXPIRE_MINUTES)
@@ -105,14 +132,40 @@ async def request_email_otp(email: str, purpose: str = "login") -> Dict[str, Any
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
-        # Invalidate any prior active OTPs for this email
+        # Check for an existing active OTP to preserve attempt count / enforce lockout
+        cursor.execute(
+            """
+            SELECT id, attempts, expires_at
+            FROM auth_otp_codes
+            WHERE email = %s
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            (email,),
+        )
+        existing = cursor.fetchone()
+        prev_attempts = 0
+        if existing:
+            _, existing_attempts, existing_expires_at = existing[0], int(existing[1] or 0), existing[2]
+            if existing_expires_at is not None:
+                if existing_expires_at.tzinfo is None:
+                    existing_expires_at = existing_expires_at.replace(tzinfo=timezone.utc)
+                if now <= existing_expires_at:
+                    if existing_attempts >= MAX_OTP_ATTEMPTS:
+                        cursor.close()
+                        raise RateLimitError(
+                            "Maximum verification attempts exceeded. Please wait before requesting a new code."
+                        )
+                    prev_attempts = existing_attempts
+
+        # Invalidate any prior active OTPs for this email while preserving active attempt count
         cursor.execute("DELETE FROM auth_otp_codes WHERE email = %s", (email,))
         cursor.execute(
             """
             INSERT INTO auth_otp_codes (email, otp_hash, purpose, expires_at, attempts, created_at)
-            VALUES (%s, %s, %s, %s, 0, %s)
+            VALUES (%s, %s, %s, %s, %s, %s)
             """,
-            (email, otp_hash, purpose, expires_at, now)
+            (email, otp_hash, purpose, expires_at, prev_attempts, now)
         )
         conn.commit()
         cursor.close()
@@ -122,9 +175,13 @@ async def request_email_otp(email: str, purpose: str = "login") -> Dict[str, Any
 
         logger.info(f"[AUTH OTP] Email: {email} | Verification Code: [REDACTED] | Delivery: {delivery_res.get('status')}")
 
-        allow_dev_otp = (
-            os.getenv("DOCUSAGE_ENV", "dev").lower() != "production"
-            and (os.getenv("ENABLE_DEV_OTP", "false").lower() in ("true", "1", "yes") or "PYTEST_CURRENT_TEST" in os.environ)
+        env_name = (settings.docusage_env or "development").lower()
+        is_dev_or_test = env_name in ("development", "test")
+        if not is_dev_or_test and delivery_res.get("status") != "delivered":
+            raise EmailDeliveryError("Failed to deliver verification email.")
+
+        allow_dev_otp = is_dev_or_test and (
+            bool(settings.enable_dev_otp) or "PYTEST_CURRENT_TEST" in os.environ
         )
 
         return {
@@ -137,20 +194,6 @@ async def request_email_otp(email: str, purpose: str = "login") -> Dict[str, Any
     finally:
         release_db_connection(conn)
 
-def ensure_profile_schema(cursor):
-    try:
-        cursor.execute("""
-            ALTER TABLE users ADD COLUMN IF NOT EXISTS title VARCHAR(255);
-            ALTER TABLE users ADD COLUMN IF NOT EXISTS department VARCHAR(255);
-            ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(50);
-            ALTER TABLE users ADD COLUMN IF NOT EXISTS bio TEXT;
-            ALTER TABLE users ADD COLUMN IF NOT EXISTS jurisdictions JSONB DEFAULT '[]'::jsonb;
-            ALTER TABLE users ADD COLUMN IF NOT EXISTS timezone VARCHAR(100) DEFAULT 'UTC';
-            ALTER TABLE users ADD COLUMN IF NOT EXISTS preferences JSONB DEFAULT '{}'::jsonb;
-        """)
-    except Exception as e:
-        logger.warning(f"[DB SCHEMA] Schema column verification note: {e}")
-
 async def verify_email_otp(
     email: str,
     otp_code: str,
@@ -162,7 +205,6 @@ async def verify_email_otp(
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
-        ensure_profile_schema(cursor)
         cursor.execute(
             """
             SELECT id, otp_hash, expires_at, attempts 
@@ -170,6 +212,7 @@ async def verify_email_otp(
             WHERE email = %s 
             ORDER BY created_at DESC 
             LIMIT 1
+            FOR UPDATE
             """,
             (email,)
         )
@@ -204,81 +247,56 @@ async def verify_email_otp(
         cursor.execute("DELETE FROM auth_otp_codes WHERE id = %s", (otp_id,))
         conn.commit()
 
-        # Lookup or create user
+        # Lookup existing invited user; never auto-enroll unknown emails
         cursor.execute("SELECT id, email, name, is_active FROM users WHERE email = %s", (email,))
         user_row = cursor.fetchone()
         if not user_row:
-            user_id = str(uuid.uuid4())
-            display_name = name.strip() if name and name.strip() else email.split("@")[0].replace(".", " ").title()
-            cursor.execute(
-                """
-                INSERT INTO users (id, email, name, title, department, is_active)
-                VALUES (%s, %s, %s, %s, %s, TRUE)
-                RETURNING id, email, name, is_active
-                """,
-                (user_id, email, display_name, title, department)
-            )
-            user_row = cursor.fetchone()
+            cursor.close()
+            raise PermissionError("Account not found or not invited to an organization.")
+
+        if not user_row[3]:
+            cursor.close()
+            raise PermissionError("User account is inactive.")
+
+        if name or title or department:
+            updates = []
+            params = []
+            if name:
+                updates.append("name = %s")
+                params.append(name.strip())
+            if title:
+                updates.append("title = %s")
+                params.append(title.strip())
+            if department:
+                updates.append("department = %s")
+                params.append(department.strip())
+            params.append(str(user_row[0]))
+            cursor.execute(f"UPDATE users SET {', '.join(updates)} WHERE id = %s", tuple(params))
             conn.commit()
-        else:
-            if name or title or department:
-                updates = []
-                params = []
-                if name:
-                    updates.append("name = %s")
-                    params.append(name.strip())
-                if title:
-                    updates.append("title = %s")
-                    params.append(title.strip())
-                if department:
-                    updates.append("department = %s")
-                    params.append(department.strip())
-                params.append(str(user_row[0]))
-                cursor.execute(f"UPDATE users SET {', '.join(updates)} WHERE id = %s", tuple(params))
-                conn.commit()
 
         user_id, email_val, name_val = str(user_row[0]), user_row[1], user_row[2]
 
-        # Lookup organization membership and priority
+        # Lookup organization membership and priority; reject uninvited/orgless users
         cursor.execute(
             """
             SELECT m.org_id, r.role_name, COALESCE(m.custom_priority_override, r.priority) as priority, r.is_admin
             FROM organization_members m
             JOIN organization_roles r ON m.role_id = r.id
             WHERE m.user_id = %s
+            ORDER BY m.org_id
             LIMIT 1
             """,
             (user_id,)
         )
         mem_row = cursor.fetchone()
-
         if not mem_row:
-            # Check if default org exists, otherwise assign default Associate role
-            cursor.execute("SELECT id FROM organizations LIMIT 1")
-            org = cursor.fetchone()
-            org_id = str(org[0]) if org else str(uuid.uuid4())
-            
-            cursor.execute("SELECT id, priority, is_admin FROM organization_roles WHERE org_id = %s AND role_name = 'Associate'", (org_id,))
-            role = cursor.fetchone()
-            if not role:
-                cursor.execute("SELECT id, priority, is_admin FROM organization_roles WHERE org_id = %s LIMIT 1", (org_id,))
-                role = cursor.fetchone()
+            cursor.close()
+            raise PermissionError("User is not a member of any organization.")
 
-            role_id = role[0] if role else 1
-            priority = role[1] if role else 40
-            is_admin = role[2] if role else False
-            role_name = "Associate"
-
-            cursor.execute(
-                "INSERT INTO organization_members (org_id, user_id, role_id) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
-                (org_id, user_id, role_id)
-            )
-            conn.commit()
-        else:
-            org_id = str(mem_row[0])
-            role_name = mem_row[1]
-            priority = mem_row[2]
-            is_admin = mem_row[3]
+        org_id = str(mem_row[0])
+        role_name = mem_row[1]
+        priority = mem_row[2]
+        is_admin = mem_row[3]
 
         cursor.close()
 
@@ -337,7 +355,7 @@ async def refresh_user_tokens(refresh_token: str) -> Dict[str, Any]:
     try:
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT id, is_revoked, expires_at FROM refresh_tokens WHERE token_hash = %s",
+            "SELECT id, is_revoked, expires_at FROM refresh_tokens WHERE token_hash = %s FOR UPDATE",
             (token_hash,)
         )
         row = cursor.fetchone()
@@ -351,30 +369,50 @@ async def refresh_user_tokens(refresh_token: str) -> Dict[str, Any]:
 
         if is_revoked or now > expires_at:
             # Revoke entire token family on detected replay
-            cursor.execute("UPDATE refresh_tokens SET is_revoked = TRUE WHERE family_id = %s", (family_id,))
+            cursor.execute(
+                "UPDATE refresh_tokens SET is_revoked = TRUE WHERE family_id = %s AND user_id = %s",
+                (family_id, user_id),
+            )
             conn.commit()
             raise ValueError("Refresh token expired or compromised. Please login again.")
 
-        # Invalidate consumed token (single use)
-        cursor.execute("UPDATE refresh_tokens SET is_revoked = TRUE WHERE id = %s", (rt_id,))
+        # Atomically invalidate consumed token (single use)
+        cursor.execute(
+            "UPDATE refresh_tokens SET is_revoked = TRUE WHERE id = %s AND is_revoked = FALSE RETURNING id",
+            (rt_id,),
+        )
+        consumed = cursor.fetchone()
+        if not consumed:
+            cursor.execute(
+                "UPDATE refresh_tokens SET is_revoked = TRUE WHERE family_id = %s AND user_id = %s",
+                (family_id, user_id),
+            )
+            conn.commit()
+            raise ValueError("Refresh token expired or compromised. Please login again.")
         conn.commit()
 
-        # Fetch live user & role details
+        # Fetch live user & role details; enforce active account and deterministic org selection
         cursor.execute(
             """
-            SELECT u.email, u.name, m.org_id, r.role_name, COALESCE(m.custom_priority_override, r.priority), r.is_admin
+            SELECT u.email, u.name, m.org_id, r.role_name, COALESCE(m.custom_priority_override, r.priority), r.is_admin, u.is_active
             FROM users u
             JOIN organization_members m ON u.id = m.user_id
             JOIN organization_roles r ON m.role_id = r.id
             WHERE u.id = %s
+            ORDER BY m.org_id
+            LIMIT 1
             """,
             (user_id,)
         )
         user_row = cursor.fetchone()
         if not user_row:
             raise ValueError("User not found.")
+        if not user_row[6]:
+            raise PermissionError("User account is inactive.")
 
-        email, name, org_id, role_name, priority, is_admin = user_row[0], user_row[1], str(user_row[2]), user_row[3], user_row[4], user_row[5]
+        email, name, org_id, role_name, priority, is_admin = (
+            user_row[0], user_row[1], str(user_row[2]), user_row[3], user_row[4], user_row[5]
+        )
 
         # Issue new Access Token (30 min) + Rotated Refresh Token (7 days)
         new_access_token = create_access_token(
@@ -421,7 +459,6 @@ async def fetch_user_full_profile(user_id: str) -> Dict[str, Any]:
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
-        ensure_profile_schema(cursor)
         cursor.execute(
             """
             SELECT u.id, u.email, u.name, u.title, u.department, u.phone, u.bio,
@@ -440,7 +477,7 @@ async def fetch_user_full_profile(user_id: str) -> Dict[str, Any]:
         row = cursor.fetchone()
         if not row:
             cursor.close()
-            raise ValueError("User not found.")
+            raise LookupError("User not found.")
 
         # Count active unrevoked sessions
         cursor.execute(
@@ -452,7 +489,7 @@ async def fetch_user_full_profile(user_id: str) -> Dict[str, Any]:
             (user_id,)
         )
         sess_row = cursor.fetchone()
-        active_count = sess_row[0] if sess_row else 1
+        active_count = int(sess_row[0]) if sess_row and sess_row[0] is not None else 0
         cursor.close()
 
         jurisdictions = row[7]
@@ -462,7 +499,7 @@ async def fetch_user_full_profile(user_id: str) -> Dict[str, Any]:
             except Exception:
                 jurisdictions = [jurisdictions]
         elif jurisdictions is None:
-            jurisdictions = ["Delaware (Bar #48921)", "New York (Bar #512093)"]
+            jurisdictions = []
 
         prefs = row[9]
         if isinstance(prefs, str):
@@ -471,33 +508,27 @@ async def fetch_user_full_profile(user_id: str) -> Dict[str, Any]:
             except Exception:
                 prefs = {}
         elif prefs is None:
-            prefs = {
-                "default_policy_id": None,
-                "risk_tolerance": "conservative",
-                "alert_high_risk": True,
-                "alert_delegation": True,
-                "weekly_digest": True,
-            }
+            prefs = {}
 
         return {
             "id": str(row[0]),
             "email": row[1],
-            "name": row[2] or (row[1].split("@")[0].replace(".", " ").title() if row[1] else "Counsel"),
-            "title": row[3] or "Senior Regulatory & Privacy Counsel",
-            "department": row[4] or "Commercial Contracts & AI Governance",
-            "phone": row[5] or "+1 (212) 555-0198",
-            "bio": row[6] or "Specializing in cross-border tech transactions, M&A regulatory diligence, and enterprise data governance frameworks across high-compliance jurisdictions.",
+            "name": row[2] or (row[1].split("@")[0].replace(".", " ").title() if row[1] else ""),
+            "title": row[3] or "",
+            "department": row[4] or "",
+            "phone": row[5] or "",
+            "bio": row[6] or "",
             "jurisdictions": jurisdictions,
-            "timezone": row[8] or "America/New_York (EST)",
+            "timezone": row[8] or "UTC",
             "preferences": prefs,
             "avatar_url": row[10],
             "created_at": row[11].isoformat() if row[11] else None,
             "org_id": str(row[12]) if row[12] else "",
-            "org_name": row[13] or "Enterprise Legal Group",
+            "org_name": row[13] or "",
             "role_name": row[14] or "Associate",
             "priority": row[15] if row[15] is not None else 40,
             "is_admin": bool(row[16]),
-            "active_sessions_count": max(1, active_count),
+            "active_sessions_count": active_count,
         }
     finally:
         release_db_connection(conn)
@@ -508,7 +539,9 @@ async def save_user_profile(user_id: str, updates: Dict[str, Any]) -> Dict[str, 
     fields_to_update = {}
     for k, v in updates.items():
         if k in allowed_fields:
-            if k in ("jurisdictions", "preferences") and not isinstance(v, str):
+            if k == "avatar_url":
+                fields_to_update[k] = _validate_avatar_url(v)
+            elif k in ("jurisdictions", "preferences") and not isinstance(v, str):
                 fields_to_update[k] = json.dumps(v)
             else:
                 fields_to_update[k] = v
@@ -517,7 +550,6 @@ async def save_user_profile(user_id: str, updates: Dict[str, Any]) -> Dict[str, 
         conn = get_db_connection()
         try:
             cursor = conn.cursor()
-            ensure_profile_schema(cursor)
             set_clauses = [f"{k} = %s" for k in fields_to_update.keys()]
             values = list(fields_to_update.values())
             values.append(user_id)
@@ -538,12 +570,16 @@ async def revoke_user_sessions(user_id: str, refresh_token: Optional[str] = None
         cursor = conn.cursor()
         if refresh_token:
             token_hash = hashlib.sha256(refresh_token.encode("utf-8")).hexdigest()
-            cursor.execute("SELECT family_id FROM refresh_tokens WHERE token_hash = %s", (token_hash,))
+            cursor.execute(
+                "SELECT family_id FROM refresh_tokens WHERE token_hash = %s AND user_id = %s",
+                (token_hash, user_id),
+            )
             row = cursor.fetchone()
             if row:
-                cursor.execute("UPDATE refresh_tokens SET is_revoked = TRUE WHERE family_id = %s", (row[0],))
-            else:
-                cursor.execute("UPDATE refresh_tokens SET is_revoked = TRUE WHERE user_id = %s", (user_id,))
+                cursor.execute(
+                    "UPDATE refresh_tokens SET is_revoked = TRUE WHERE family_id = %s AND user_id = %s",
+                    (row[0], user_id),
+                )
         else:
             cursor.execute("UPDATE refresh_tokens SET is_revoked = TRUE WHERE user_id = %s", (user_id,))
         conn.commit()
@@ -570,38 +606,17 @@ async def list_user_sessions(user_id: str) -> List[Dict[str, Any]]:
         cursor.close()
 
         sessions = []
-        device_names = [
-            'MacBook Pro 16" (Sonoma) • Chrome 124.0',
-            'iPad Pro 12.9" • Safari Mobile',
-            'ThinkPad X1 Carbon • Enterprise Enclave',
-            'Windows 11 Workstation • Edge',
-        ]
-        ip_addresses = [
-            '198.51.100.24 (New York, US)',
-            '198.51.100.88 (New York, US)',
-            '192.0.2.140 (Wilmington, DE)',
-            '203.0.113.12 (San Francisco, CA)',
-        ]
         for idx, r in enumerate(rows):
             s_id = str(r[0])
-            created = r[1].isoformat() if r[1] else datetime.now(timezone.utc).isoformat()
+            created = r[1].isoformat() if r[1] else None
             expires = r[2].isoformat() if r[2] else ""
             sessions.append({
                 "id": s_id,
-                "device_info": device_names[idx % len(device_names)],
-                "ip_address": ip_addresses[idx % len(ip_addresses)],
+                "device_info": None,
+                "ip_address": None,
                 "last_active": created,
                 "expires_at": expires,
                 "is_current": idx == 0,
-            })
-        if not sessions:
-            sessions.append({
-                "id": "current-session-0",
-                "device_info": 'MacBook Pro 16" (Sonoma) • Chrome 124.0',
-                "ip_address": '198.51.100.24 (New York, US)',
-                "last_active": datetime.now(timezone.utc).isoformat(),
-                "expires_at": (datetime.now(timezone.utc) + timedelta(days=7)).isoformat(),
-                "is_current": True,
             })
         return sessions
     finally:
@@ -609,10 +624,18 @@ async def list_user_sessions(user_id: str) -> List[Dict[str, Any]]:
 
 
 async def revoke_single_session(user_id: str, session_id: str) -> None:
+    try:
+        valid_session_id = str(uuid.UUID(str(session_id)))
+    except (ValueError, AttributeError) as exc:
+        raise ValueError("Invalid session_id format.") from exc
+
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
-        cursor.execute("UPDATE refresh_tokens SET is_revoked = TRUE WHERE user_id = %s AND id = %s", (user_id, session_id))
+        cursor.execute(
+            "UPDATE refresh_tokens SET is_revoked = TRUE WHERE user_id = %s AND id = %s",
+            (user_id, valid_session_id),
+        )
         conn.commit()
         cursor.close()
     finally:

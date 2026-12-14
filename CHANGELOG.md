@@ -9,6 +9,19 @@ and this project adheres to Semantic Versioning.
 
 ---
 
+## [Unreleased] - 2026-12-15 01:02:00 UTC+05:30
+
+### Security
+- **Phase 2A — Auth, OTP, Session Rotation & Profile Security**:
+  - Enforced `EmailStr` validation on `OTPRequest.email` and `OTPVerify.email`, active user checks (`users.is_active = TRUE`) in `get_current_user`, `verify_email_otp`, and `refresh_user_tokens`, and strict `user.is_admin` enforcement in `require_admin` (removing role-string privilege escalation).
+  - Hardened OTP generation and delivery in `services/auth.py` using `secrets.randbelow`, preserving active attempt counts against lockout bypasses, redacting plaintext OTPs from logs, restricting `dev_otp` strictly to `development`/`test` environments, and failing closed (HTTP 503) when email delivery fails in non-dev/non-test environments.
+  - Locked OTP verification (`SELECT ... FOR UPDATE`, `attempts < 5`) and removed uninvited user/tenant auto-enrollment into `SELECT id FROM organizations LIMIT 1`.
+  - Hardened refresh token rotation with `SELECT ... FOR UPDATE` and atomic `UPDATE ... WHERE is_revoked = FALSE RETURNING`, scoped `family_id` revocation with `AND user_id = %s` in `revoke_user_sessions`, and added `ORDER BY m.org_id LIMIT 1` for multi-org users.
+  - Removed `ensure_profile_schema()` per-request DDL execution, removed fabricated profile/session entries, added UUID validation on `revoke_single_session`, validated `avatar_url` against unsafe schemes, and sanitized 500 error responses in `routes/auth.py`.
+  - Converted `backend/tests/test_auth_and_rbac.py` to deterministic offline execution (13/13 passing, 0 skipped).
+
+---
+
 ## [Unreleased] - 2026-12-15 00:58:00 UTC+05:30
 
 ### Security
