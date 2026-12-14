@@ -9,6 +9,20 @@ and this project adheres to Semantic Versioning.
 
 ---
 
+## [Unreleased] - 2026-12-15 01:07:00 UTC+05:30
+
+### Security
+- **Phase 2B — Hierarchical RBAC, Multi-Tenancy & Admin Endpoints**:
+  - Hardened `check_contract_access` in `services/rbac.py` to fail closed on null/empty `org_id`, fail closed when `created_by_user_id IS NULL` (for non-admin/non-grantee/non-`org_wide` access), default missing creator priority to `100`, remove the `user.role` string admin bypass (requiring `user.is_admin is True`), and normalize naive `expires_at` datetimes to UTC.
+  - Enforced UUID, `permission_level` (`view`/`edit`/`admin`), and same-organization target-user validation in `grant_contract_access`, organization-scoped `role_id` validation in `update_member_role`, and mandatory non-empty `org_id` filtering in `update_org_role`.
+  - Protected `GET /admin/org/roles` and `GET /admin/org/members` with `require_admin` in `routes/admin.py`, mapped `ValueError`/cross-tenant/not-found errors to `400`/`403`/`404`, and masked internal 500 errors.
+
+### Changed
+- Rewrote `backend/tests/test_rbac_hierarchy.py` to run deterministically offline with `FakeDBPool` (removing `skipif(not is_db_connected())`) and added vertical-slice tests for fail-closed RBAC and admin org-boundary enforcement (10/10 passing).
+- Rewrote `backend/tests/test_rbac_properties.py` so Hypothesis property tests exercise the real `rbac.check_contract_access` against `FakeDBPool` instead of a local decoy function.
+
+---
+
 ## [Unreleased] - 2026-12-15 01:04:00 UTC+05:30
 
 ### Security

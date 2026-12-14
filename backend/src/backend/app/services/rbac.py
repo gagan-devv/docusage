@@ -65,13 +65,13 @@ async def check_contract_access(user: CurrentUser, contract_id: str, required_le
 
         contract_org_id, creator_id, access_scope = str(c_row[1]) if c_row[1] else None, str(c_row[2]) if c_row[2] else None, c_row[3]
 
-        # Multi-tenant isolation boundary: reject cross-organization access
-        if contract_org_id and user.org_id and str(contract_org_id) != str(user.org_id):
+        # Multi-tenant isolation boundary: fail closed on missing or mismatched org_id
+        if not contract_org_id or not user.org_id or str(contract_org_id) != str(user.org_id):
             cursor.close()
             return False
 
-        # Org admin / owner has full access within own organization
-        if user.is_admin or user.role.lower() in ("partner", "admin", "owner"):
+        # Org admin has full access within own organization (only explicit is_admin flag)
+        if user.is_admin is True:
             cursor.close()
             return True
 
@@ -92,6 +92,8 @@ async def check_contract_access(user: CurrentUser, contract_id: str, required_le
         grant = cursor.fetchone()
         if grant:
             permission_level, expires_at = grant[1], grant[2]
+            if expires_at is not None and expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
             if expires_at is None or expires_at > datetime.now(timezone.utc):
                 if required_level == "admin":
                     cursor.close()
@@ -110,7 +112,7 @@ async def check_contract_access(user: CurrentUser, contract_id: str, required_le
 
         if not creator_id:
             cursor.close()
-            return True
+            return False
 
         # Evaluate Seniority: User Priority > Creator Priority (Superiors only)
         cursor.execute(
@@ -125,7 +127,7 @@ async def check_contract_access(user: CurrentUser, contract_id: str, required_le
         creator_row = cursor.fetchone()
         cursor.close()
 
-        creator_priority = creator_row[0] if creator_row else 10
+        creator_priority = creator_row[0] if creator_row else 100
         return user.priority > creator_priority
     finally:
         release_db_connection(conn)
@@ -137,14 +139,41 @@ async def grant_contract_access(
     permission_level: str = "view",
     expires_at: Optional[datetime] = None,
 ) -> Dict[str, Any]:
+    try:
+        valid_contract_id = str(uuid.UUID(str(contract_id)))
+    except (ValueError, AttributeError):
+        raise ValueError("Invalid contract_id UUID")
+    try:
+        valid_target_user_id = str(uuid.UUID(str(target_user_id)))
+    except (ValueError, AttributeError):
+        raise ValueError("Invalid target_user_id UUID")
+
+    if permission_level not in ("view", "edit", "admin"):
+        raise ValueError("Invalid permission_level; must be 'view', 'edit', or 'admin'")
+
     # Verify granter can access/administer contract
-    can_grant = await check_contract_access(granted_by, contract_id, required_level="admin")
+    can_grant = await check_contract_access(granted_by, valid_contract_id, required_level="admin")
     if not can_grant:
         raise PermissionError("You do not have permission to delegate access for this contract.")
 
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
+        cursor.execute("SELECT org_id FROM contracts WHERE id = %s", (valid_contract_id,))
+        contract_row = cursor.fetchone()
+        if not contract_row or not contract_row[0]:
+            cursor.close()
+            raise ValueError("Contract not found")
+        contract_org_id = str(contract_row[0])
+
+        cursor.execute(
+            "SELECT 1 FROM organization_members WHERE org_id = %s AND user_id = %s",
+            (contract_org_id, valid_target_user_id),
+        )
+        if not cursor.fetchone():
+            cursor.close()
+            raise PermissionError("Target user does not belong to the contract's organization")
+
         cursor.execute(
             """
             INSERT INTO contract_access_grants (contract_id, user_id, granted_by_user_id, permission_level, expires_at, granted_at)
@@ -157,7 +186,7 @@ async def grant_contract_access(
                 granted_at = NOW()
             RETURNING id, contract_id, user_id, permission_level, expires_at, granted_at
             """,
-            (str(contract_id), str(target_user_id), granted_by.id, permission_level, expires_at)
+            (valid_contract_id, valid_target_user_id, granted_by.id, permission_level, expires_at)
         )
         row = cursor.fetchone()
         conn.commit()
@@ -266,21 +295,20 @@ async def list_org_roles(org_id: str) -> List[Dict[str, Any]]:
         release_db_connection(conn)
 
 async def update_org_role(role_id: int, priority: int, description: Optional[str] = None, org_id: Optional[str] = None) -> Dict[str, Any]:
+    if not org_id:
+        raise ValueError("Organization ID is required")
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
-        query = """
+        cursor.execute(
+            """
             UPDATE organization_roles 
             SET priority = %s, description = COALESCE(%s, description)
-            WHERE id = %s
-        """
-        params = [priority, description, role_id]
-        if org_id:
-            query += " AND org_id = %s"
-            params.append(str(org_id))
-        query += " RETURNING id, org_id, role_name, priority, description, is_admin"
-
-        cursor.execute(query, tuple(params))
+            WHERE id = %s AND org_id = %s
+            RETURNING id, org_id, role_name, priority, description, is_admin
+            """,
+            (priority, description, role_id, str(org_id)),
+        )
         row = cursor.fetchone()
         conn.commit()
         cursor.close()
@@ -339,9 +367,19 @@ async def update_member_role(
     role_id: int, 
     custom_priority_override: Optional[int] = None
 ) -> Dict[str, Any]:
+    if not org_id:
+        raise ValueError("Organization ID is required")
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id FROM organization_roles WHERE id = %s AND org_id = %s",
+            (role_id, str(org_id)),
+        )
+        if not cursor.fetchone():
+            cursor.close()
+            raise ValueError("Role not found in organization")
+
         cursor.execute(
             """
             UPDATE organization_members
