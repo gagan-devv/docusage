@@ -58,12 +58,16 @@ CREATE TABLE IF NOT EXISTS contracts (
     org_id UUID REFERENCES organizations(id) ON DELETE CASCADE,
     created_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
     access_scope VARCHAR(20) DEFAULT 'seniority',
+    ingestion_status VARCHAR(32) NOT NULL DEFAULT 'pending',
+    task_id VARCHAR(128),
     created_at TIMESTAMP DEFAULT NOW()
 );
 
 ALTER TABLE contracts ADD COLUMN IF NOT EXISTS org_id UUID REFERENCES organizations(id) ON DELETE CASCADE;
 ALTER TABLE contracts ADD COLUMN IF NOT EXISTS created_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL;
 ALTER TABLE contracts ADD COLUMN IF NOT EXISTS access_scope VARCHAR(20) DEFAULT 'seniority';
+ALTER TABLE contracts ADD COLUMN IF NOT EXISTS ingestion_status VARCHAR(32) NOT NULL DEFAULT 'pending';
+ALTER TABLE contracts ADD COLUMN IF NOT EXISTS task_id VARCHAR(128);
 
 -- 6. Granular Contract Access Grants (Explicit Senior-to-Junior Overrides)
 CREATE TABLE IF NOT EXISTS contract_access_grants (
@@ -72,7 +76,7 @@ CREATE TABLE IF NOT EXISTS contract_access_grants (
     user_id UUID REFERENCES users(id) ON DELETE CASCADE,
     granted_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
     permission_level VARCHAR(20) DEFAULT 'view' CHECK (permission_level IN ('view', 'edit', 'admin')),
-    expires_at TIMESTAMP NULL,
+    expires_at TIMESTAMPTZ NULL,
     granted_at TIMESTAMP DEFAULT NOW(),
     UNIQUE(contract_id, user_id)
 );
@@ -83,7 +87,7 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
     user_id UUID REFERENCES users(id) ON DELETE CASCADE,
     token_hash VARCHAR(255) NOT NULL UNIQUE,
     family_id UUID NOT NULL,
-    expires_at TIMESTAMP NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
     is_revoked BOOLEAN DEFAULT FALSE,
     created_at TIMESTAMP DEFAULT NOW()
 );
@@ -94,7 +98,7 @@ CREATE TABLE IF NOT EXISTS auth_otp_codes (
     email VARCHAR(255) NOT NULL,
     otp_hash VARCHAR(255) NOT NULL,
     purpose VARCHAR(50) DEFAULT 'login',
-    expires_at TIMESTAMP NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
     attempts INT DEFAULT 0,
     created_at TIMESTAMP DEFAULT NOW()
 );
@@ -127,12 +131,18 @@ CREATE TABLE IF NOT EXISTS clauses (
 
 ALTER TABLE clauses ADD COLUMN IF NOT EXISTS parent_document_id UUID REFERENCES parent_documents(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS idx_clauses_parent_doc_id ON clauses(parent_document_id);
+-- HNSW index supports cosine similarity search even on empty tables without ivfflat training rows
+CREATE INDEX IF NOT EXISTS idx_clauses_embedding ON clauses USING hnsw (embedding vector_cosine_ops);
 
 CREATE TABLE IF NOT EXISTS policies (
     id SERIAL PRIMARY KEY,
+    org_id UUID REFERENCES organizations(id) ON DELETE CASCADE,
     name VARCHAR(255) NOT NULL,
-    rules JSONB
+    rules JSONB,
+    UNIQUE(org_id, name)
 );
+
+ALTER TABLE policies ADD COLUMN IF NOT EXISTS org_id UUID REFERENCES organizations(id) ON DELETE CASCADE;
 
 CREATE TABLE IF NOT EXISTS evals (
     id SERIAL PRIMARY KEY,
@@ -144,6 +154,7 @@ CREATE TABLE IF NOT EXISTS evals (
 
 CREATE TABLE IF NOT EXISTS user_settings (
     id SERIAL PRIMARY KEY,
+    org_id UUID REFERENCES organizations(id) ON DELETE CASCADE,
     provider VARCHAR(50) NOT NULL UNIQUE,
     selected_llm VARCHAR(100) NOT NULL,
     selected_embedding VARCHAR(100) NOT NULL,
@@ -152,6 +163,23 @@ CREATE TABLE IF NOT EXISTS user_settings (
     is_active BOOLEAN DEFAULT TRUE,
     updated_at TIMESTAMP DEFAULT NOW()
 );
+
+ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS org_id UUID REFERENCES organizations(id) ON DELETE CASCADE;
+
+-- 11. Contract Analysis Threads (LangGraph / Policy Analysis State)
+CREATE TABLE IF NOT EXISTS contract_analysis_threads (
+    thread_id VARCHAR(128) PRIMARY KEY,
+    contract_id UUID NOT NULL REFERENCES contracts(id) ON DELETE CASCADE,
+    org_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    policy_id INT NOT NULL REFERENCES policies(id) ON DELETE RESTRICT,
+    created_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    status VARCHAR(50) NOT NULL DEFAULT 'started',
+    last_result JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_analysis_threads_contract ON contract_analysis_threads(contract_id);
 
 -- Seed Default Organization and Roles
 DO $$

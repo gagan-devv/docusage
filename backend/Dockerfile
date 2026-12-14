@@ -24,14 +24,18 @@ FROM python:3.12-slim AS runner
 WORKDIR /app
 
 ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONPATH=/app \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
 # Copy virtual environment from builder
 COPY --from=builder /opt/venv /opt/venv
 
-# Copy application source
-COPY . .
+# Create non-root user and copy application source
+RUN groupadd --system appuser && useradd --system --gid appuser --create-home appuser
+COPY --chown=appuser:appuser . .
+
+USER appuser
 
 EXPOSE 8000
 

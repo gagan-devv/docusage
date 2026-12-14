@@ -1,21 +1,55 @@
 import os
 from contextlib import asynccontextmanager
+import redis
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
+from src.backend.app.config import settings
 from src.backend.app.routes.contracts import router as contracts_router
 from src.backend.app.routes.metrics import router as metrics_router
 from src.backend.app.routes.policies import router as policies_router
-from src.backend.app.utils.db import close_db_connection
+from src.backend.app.utils.db import close_db_pool, get_db_connection, init_db_pool, release_db_connection
 from src.backend.app.utils.logging import logger
 from src.backend.app.utils.metrics import http_requests_total
+
+
+def _check_postgres() -> bool:
+    conn = None
+    try:
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1;")
+            cur.fetchone()
+        return True
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            release_db_connection(conn)
+
+
+def _check_redis() -> bool:
+    try:
+        client = redis.Redis(
+            host=settings.redis_host,
+            port=settings.redis_port,
+            socket_connect_timeout=2,
+            socket_timeout=2,
+        )
+        return bool(client.ping())
+    except Exception:
+        return False
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Starting Docusage API application...")
+    if os.getenv("DOCUSAGE_ENV") != "test":
+        init_db_pool()
     yield
     logger.info("Shutting down Docusage API and releasing database connections...")
-    close_db_connection()
+    close_db_pool()
 
 app = FastAPI(
     title="Docusage API",
@@ -69,6 +103,21 @@ app.include_router(settings_router, prefix="/settings", tags=["settings"])
 @app.get("/health", tags=["system"])
 async def health_check():
     return {"status": "healthy", "service": "docusage"}
+
+@app.get("/health/ready", tags=["system"])
+async def readiness_check():
+    pg_ok = _check_postgres()
+    redis_ok = _check_redis()
+    checks = {
+        "postgres": "ok" if pg_ok else "error",
+        "redis": "ok" if redis_ok else "error",
+    }
+    if not (pg_ok and redis_ok):
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unhealthy", "checks": checks},
+        )
+    return {"status": "ready", "checks": checks}
 
 @app.get("/", tags=["system"])
 async def root():

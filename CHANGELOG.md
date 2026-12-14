@@ -9,6 +9,28 @@ and this project adheres to Semantic Versioning.
 
 ---
 
+## [Unreleased] - 2026-12-15 00:55:00 UTC+05:30
+
+### Added
+- **Phase 1A — DB Pool, Schema & Health Readiness**:
+  - Added `GET /health/ready` readiness endpoint in `backend/src/backend/app/main.py` checking PostgreSQL (`SELECT 1`) and Redis (`PING`), returning HTTP 503 when unhealthy and HTTP 200 when ready.
+  - Added `DatabaseUnavailableError`, `init_db_pool()`, `close_db_pool()`, and `pgvector` adapter registration on connection checkout in `backend/src/backend/app/utils/db.py`.
+  - Added `contract_analysis_threads` table (`idx_analysis_threads_contract`), `idx_clauses_embedding` HNSW vector index, `contracts.ingestion_status` / `contracts.task_id`, and `org_id` columns on `policies` and `user_settings` in `scripts/setup_db.sql`.
+  - Added `backend/tests/test_db_and_schema.py` (7 offline TDD tests).
+
+### Changed
+- Replaced `SimpleConnectionPool` with lock-guarded `ThreadedConnectionPool` and removed silent `localhost` fallback on `OperationalError` in `backend/src/backend/app/utils/db.py`.
+- Converted `expires_at` columns in `contract_access_grants`, `refresh_tokens`, and `auth_otp_codes` to `TIMESTAMPTZ` in `scripts/setup_db.sql`.
+
+### Fixed
+- Rolled back (or closed/discarded if broken) pooled connections on `release_db_connection()` to prevent `InFailedSqlTransaction` pool poisoning.
+- Prevented premature `DELETE FROM clauses` before `ingest_contract_with_parents()` succeeds and fixed `UnboundLocalError` in `finally:` on early DB connection failure in `scripts/migrate_to_multi_vector.py`.
+
+### Security
+- Hardened `backend/Dockerfile` to set `PYTHONPATH=/app` and run the runtime container as non-root `appuser`.
+
+---
+
 ## [Unreleased] - 2026-12-15 00:36:00 UTC+05:30
 
 ### Added
