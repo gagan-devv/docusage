@@ -1,12 +1,17 @@
+import asyncio
 import json
 import logging
+import uuid
 from typing import Any
 
 import numpy as np
 from src.backend.app.config import settings
 from src.backend.app.services.rag import (
+    RetrievalError,
+    _safe_register_vector,
     compute_bm25_sparse_scores,
     compute_cosine_similarity,
+    decode_pgvector,
     get_embedding_model,
 )
 from src.backend.app.utils.db import get_db_connection, release_db_connection
@@ -35,41 +40,45 @@ class LegalMultiVectorRetriever:
         2. Resolve those child clauses to their parent documents (sections).
         3. Return the parent documents to provide full section context.
         """
-        try:
-            import uuid
+        if contract_id is None or not str(contract_id).strip():
+            raise ValueError("contract_id is required for multi-vector retrieval")
+        valid_uuid = str(uuid.UUID(str(contract_id)))
 
-            if contract_id:
-                valid_uuid = str(uuid.UUID(str(contract_id)))
-            else:
-                valid_uuid = None
-        except (ValueError, AttributeError):
-            return []
+        return await asyncio.to_thread(
+            self._retrieve_clauses_sync,
+            query,
+            valid_uuid,
+            top_k,
+            use_reranker,
+            filter_metadata,
+        )
 
+    def _retrieve_clauses_sync(
+        self,
+        query: str,
+        valid_uuid: str,
+        top_k: int,
+        use_reranker: bool,
+        filter_metadata: dict[str, Any] | None,
+    ) -> list[dict[str, Any]]:
         conn = None
         try:
             conn = get_db_connection()
+            _safe_register_vector(conn)
             model = get_embedding_model()
-            query_embedding = model.encode([query])[0]
+            query_embedding = np.asarray(model.encode([query])[0], dtype=np.float32)
 
             cursor = conn.cursor()
 
-            # 1. Fetch child clauses
-            if valid_uuid:
-                cursor.execute(
-                    """
-                    SELECT id, text, clause_type, entities, embedding, parent_document_id
-                    FROM clauses 
-                    WHERE contract_id = %s
-                    """,
-                    (valid_uuid,),
-                )
-            else:
-                cursor.execute(
-                    """
-                    SELECT id, text, clause_type, entities, embedding, parent_document_id
-                    FROM clauses 
-                    """
-                )
+            # 1. Fetch child clauses scoped to contract_id
+            cursor.execute(
+                """
+                SELECT id, text, clause_type, entities, embedding, parent_document_id
+                FROM clauses
+                WHERE contract_id = %s
+                """,
+                (valid_uuid,),
+            )
             rows = cursor.fetchall()
 
             if not rows:
@@ -103,14 +112,13 @@ class LegalMultiVectorRetriever:
                     "page_number": ent_dict.get("page_number", 1),
                     "section_header": ent_dict.get("section_header", "Document"),
                     "parent_document_id": parent_doc_id,
-                    "contract_id": str(contract_id) if contract_id else None,
+                    "contract_id": valid_uuid,
                 }
                 all_chunks.append(chk_obj)
 
-                if clause_emb is not None:
-                    sim = compute_cosine_similarity(
-                        query_embedding, np.array(clause_emb)
-                    )
+                decoded_emb = decode_pgvector(clause_emb)
+                if decoded_emb is not None:
+                    sim = compute_cosine_similarity(query_embedding, decoded_emb)
                 else:
                     sim = 0.0
                 dense_scores.append(sim)
@@ -134,39 +142,46 @@ class LegalMultiVectorRetriever:
                 d_rank = dense_ranks[idx]
                 s_rank = sparse_ranks[idx]
                 rrf_score = (1.0 / (rrf_k + d_rank)) + (1.0 / (rrf_k + s_rank))
+                chk["retrieval_score"] = float(rrf_score)
                 fused_candidates.append((chk, rrf_score))
 
             fused_candidates.sort(key=lambda x: x[1], reverse=True)
 
-            # 2. Extract top child clauses
+            # 2. Extract top child clauses in RRF rank order
             top_child_chunks = [c for c, _ in fused_candidates[: top_k * 2]]
 
-            # 3. Resolve parent documents
-            parent_ids = list(
-                set(
-                    [
-                        c["parent_document_id"]
-                        for c in top_child_chunks
-                        if c["parent_document_id"]
-                    ]
-                )
-            )
+            # 3. Resolve parent documents while preserving RRF rank order & deduplicating
+            ordered_parent_ids: list[str] = []
+            parent_best_score: dict[str, float] = {}
+            for c in top_child_chunks:
+                pid = c.get("parent_document_id")
+                if pid is None:
+                    continue
+                pid_str = str(pid)
+                score = float(c.get("retrieval_score", 0.0))
+                if pid_str not in parent_best_score:
+                    ordered_parent_ids.append(pid_str)
+                    parent_best_score[pid_str] = score
+                else:
+                    parent_best_score[pid_str] = max(parent_best_score[pid_str], score)
 
             results = []
-            if parent_ids:
-                format_strings = ",".join(["%s"] * len(parent_ids))
+            if ordered_parent_ids:
+                format_strings = ",".join(["%s"] * len(ordered_parent_ids))
                 cursor.execute(
                     f"""
                     SELECT id, text, clause_type, metadata, contract_id
                     FROM parent_documents
-                    WHERE id IN ({format_strings})
+                    WHERE id IN ({format_strings}) AND contract_id = %s
                     """,
-                    tuple(parent_ids),
+                    (*ordered_parent_ids, valid_uuid),
                 )
                 parent_rows = cursor.fetchall()
 
+                parent_by_id: dict[str, dict[str, Any]] = {}
                 for pr in parent_rows:
                     p_id, p_text, p_type, p_metadata, p_contract = pr
+                    p_id_str = str(p_id)
                     p_meta_dict = (
                         p_metadata
                         if isinstance(p_metadata, dict)
@@ -175,20 +190,21 @@ class LegalMultiVectorRetriever:
                         else {}
                     )
 
-                    results.append(
-                        {
-                            "id": str(p_id),
-                            "text": p_text,
-                            "clause_type": p_type,
-                            "entities": p_meta_dict,
-                            "page_number": p_meta_dict.get("page_number", 1),
-                            "section_header": p_meta_dict.get(
-                                "section_header", "Document"
-                            ),
-                            "parent_document_id": str(p_id),
-                            "contract_id": str(p_contract),
-                        }
-                    )
+                    parent_by_id[p_id_str] = {
+                        "id": p_id_str,
+                        "text": p_text,
+                        "clause_type": p_type,
+                        "entities": p_meta_dict,
+                        "page_number": p_meta_dict.get("page_number", 1),
+                        "section_header": p_meta_dict.get("section_header", "Document"),
+                        "parent_document_id": p_id_str,
+                        "contract_id": str(p_contract),
+                        "retrieval_score": parent_best_score.get(p_id_str, 0.0),
+                    }
+
+                for pid_str in ordered_parent_ids:
+                    if pid_str in parent_by_id:
+                        results.append(parent_by_id[pid_str])
 
             # If no parent documents found (e.g. legacy data), fallback to child chunks
             if not results:
@@ -202,15 +218,13 @@ class LegalMultiVectorRetriever:
 
             return results[:top_k]
 
-        except Exception as e:
-            logger.error(f"❌ MultiVector retrieval failed: {e}")
-            from src.backend.app.services.rag import (
-                retrieve_relevant_chunks_with_metadata,
-            )
-
-            return retrieve_relevant_chunks_with_metadata(query, contract_id, top_k)
+        except RetrievalError:
+            raise
+        except Exception as exc:
+            logger.error(f"❌ MultiVector retrieval failed: {exc}")
+            raise RetrievalError(f"MultiVector retrieval failed: {exc}") from exc
         finally:
-            if conn:
+            if conn is not None:
                 release_db_connection(conn)
 
     def _rerank_results(

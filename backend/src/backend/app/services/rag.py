@@ -1,11 +1,24 @@
-import re
 import json
-from sentence_transformers import SentenceTransformer
-from typing import List, Optional, Dict, Any
+import re
+import uuid
+from typing import Any, Dict, List, Optional
+
 import numpy as np
+from sentence_transformers import SentenceTransformer
+
 from src.backend.app.config import settings
 from src.backend.app.utils.db import get_db_connection, release_db_connection
 from src.backend.app.utils.metrics import rag_search_duration_seconds
+
+try:
+    from pgvector.psycopg2 import register_vector
+except Exception:  # pragma: no cover - optional at import time
+    register_vector = None  # type: ignore[assignment]
+
+
+class RetrievalError(Exception):
+    """Raised when vector decoding, embedding generation, or DB retrieval fails."""
+
 
 _model: Optional[SentenceTransformer] = None
 
@@ -21,7 +34,43 @@ def chunk_contract(file_path: str, chunk_size: int = 512) -> List[str]:
 
     return [text[i:i+chunk_size] for i in range(0, len(text), chunk_size)]
 
+def _safe_register_vector(conn: Any) -> None:
+    """Register pgvector adapter on a psycopg2 connection without failing on fake connections."""
+    if register_vector is None:
+        return
+    try:
+        register_vector(conn)
+    except Exception:
+        pass
+
+
+def decode_pgvector(raw: Any) -> Optional[np.ndarray]:
+    """Decode a pgvector column value from ndarray, sequence, or '[...]' string."""
+    if raw is None:
+        return None
+    if isinstance(raw, np.ndarray):
+        return raw.astype(np.float32, copy=False)
+    if isinstance(raw, (list, tuple)):
+        return np.asarray(raw, dtype=np.float32)
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        raw = bytes(raw).decode("utf-8")
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        if text.startswith("[") and text.endswith("]"):
+            try:
+                parsed = json.loads(text)
+            except ValueError as exc:
+                raise RetrievalError(f"Invalid pgvector string literal: {exc}") from exc
+            return np.asarray(parsed, dtype=np.float32)
+        raise RetrievalError(f"Unsupported pgvector string format: {raw!r}")
+    raise RetrievalError(f"Unsupported pgvector type: {type(raw).__name__}")
+
+
 def compute_cosine_similarity(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
+    if vec_a.size == 0 or vec_b.size == 0 or vec_a.shape != vec_b.shape:
+        return 0.0
     norm_a = np.linalg.norm(vec_a)
     norm_b = np.linalg.norm(vec_b)
     if norm_a == 0 or norm_b == 0:
@@ -64,29 +113,27 @@ def retrieve_relevant_clauses(query: str, contract_id: Any, top_k: int = 3) -> L
 
 def retrieve_relevant_chunks_with_metadata(query: str, contract_id: Any, top_k: int = 3) -> List[Dict[str, Any]]:
     """Hybrid Retrieval: Combines pgvector dense cosine similarity with sparse BM25 keyword matching via RRF."""
-    try:
-        import uuid
-        valid_uuid = str(uuid.UUID(str(contract_id)))
-    except (ValueError, AttributeError):
-        return []
+    if contract_id is None or not str(contract_id).strip():
+        raise ValueError("contract_id is required")
+    valid_uuid = str(uuid.UUID(str(contract_id)))
 
     conn = None
     try:
         conn = get_db_connection()
+        _safe_register_vector(conn)
         model = get_embedding_model()
-        query_embedding = model.encode([query])[0]
-        emb_list = query_embedding.tolist()
+        query_embedding = np.asarray(model.encode([query])[0], dtype=np.float32)
 
         cursor = conn.cursor()
-        
-        # 1. Fetch all candidate clauses for the contract
+
+        # 1. Fetch all candidate clauses scoped to the contract
         cursor.execute(
             """
             SELECT id, text, clause_type, entities, embedding
-            FROM clauses 
+            FROM clauses
             WHERE contract_id = %s
             """,
-            (valid_uuid,)
+            (valid_uuid,),
         )
         rows = cursor.fetchall()
         cursor.close()
@@ -98,20 +145,27 @@ def retrieve_relevant_chunks_with_metadata(query: str, contract_id: Any, top_k: 
         dense_scores = []
         for r in rows:
             clause_id, clause_text, clause_type, raw_entities, clause_emb = r
-            ent_dict = raw_entities if isinstance(raw_entities, dict) else json.loads(raw_entities) if isinstance(raw_entities, str) and raw_entities.startswith("{") else {}
-            
+            ent_dict = (
+                raw_entities
+                if isinstance(raw_entities, dict)
+                else json.loads(raw_entities)
+                if isinstance(raw_entities, str) and raw_entities.startswith("{")
+                else {}
+            )
+
             chk_obj = {
                 "id": clause_id,
                 "text": clause_text,
                 "clause_type": clause_type or "Clause",
                 "entities": ent_dict,
                 "page_number": ent_dict.get("page_number", 1),
-                "section_header": ent_dict.get("section_header", "Document")
+                "section_header": ent_dict.get("section_header", "Document"),
             }
             all_chunks.append(chk_obj)
 
-            if clause_emb is not None:
-                sim = compute_cosine_similarity(query_embedding, np.array(clause_emb))
+            decoded_emb = decode_pgvector(clause_emb)
+            if decoded_emb is not None:
+                sim = compute_cosine_similarity(query_embedding, decoded_emb)
             else:
                 sim = 0.0
             dense_scores.append(sim)
@@ -133,12 +187,15 @@ def retrieve_relevant_chunks_with_metadata(query: str, contract_id: Any, top_k: 
             d_rank = dense_ranks[idx]
             s_rank = sparse_ranks[idx]
             rrf_score = (1.0 / (rrf_k + d_rank)) + (1.0 / (rrf_k + s_rank))
+            chk["retrieval_score"] = float(rrf_score)
             fused_candidates.append((chk, rrf_score))
 
         fused_candidates.sort(key=lambda x: x[1], reverse=True)
         return [c for c, _ in fused_candidates[:top_k]]
-    except Exception:
-        return []
+    except RetrievalError:
+        raise
+    except Exception as exc:
+        raise RetrievalError(f"RAG retrieval failed: {exc}") from exc
     finally:
-        if conn:
+        if conn is not None:
             release_db_connection(conn)

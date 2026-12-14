@@ -9,6 +9,19 @@ and this project adheres to Semantic Versioning.
 
 ---
 
+## [Unreleased] - 2026-12-15 01:15:00 UTC+05:30
+
+### Changed
+- **Phase 3A — Retrievers (`rag.py`, `multi_vector_retriever.py`, `hybrid_retriever.py`)**:
+  - Updated `rag.py` and `LegalMultiVectorRetriever` to decode `pgvector` string/array/ndarray embeddings cleanly, safely register `pgvector` on raw connections, populate `retrieval_score`, and raise `RetrievalError` on retrieval/DB failures instead of silently returning `[]`.
+  - Offloaded synchronous DB/embedding operations in `LegalMultiVectorRetriever.retrieve_clauses` and `HybridLegalRetriever.retrieve` via `asyncio.to_thread`, preserved RRF rank ordering across `parent_documents`, and normalized `str(id)` keys during hybrid score fusion.
+  - Added `backend/tests/test_retrievers.py` (2/2 passing).
+
+### Security
+- Enforced mandatory `contract_id` scoping in `LegalMultiVectorRetriever.retrieve_clauses` and `rag.retrieve_relevant_chunks_with_metadata` (raising `ValueError` on missing/empty/invalid `contract_id`), preventing unscoped cross-tenant `clauses` scans.
+
+---
+
 ## [Unreleased] - 2026-12-15 01:13:00 UTC+05:30
 
 ### Changed
