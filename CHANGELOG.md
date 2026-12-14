@@ -9,6 +9,18 @@ and this project adheres to Semantic Versioning.
 
 ---
 
+## [Unreleased] - 2026-12-15 00:33:00 UTC+05:30
+
+### Added
+- **Phase 0B — Frontend Test Harness & `fakeFetch` Seam**:
+  - Added `FakeHttpRouter` and `installFakeFetch` in `frontend/tests/helpers/fakeFetch.ts` for deterministic offline `globalThis.fetch` mocking with method/path/regex matching, JSON/Blob/PDF responses, request header/JSON/`FormData` inspection, and loud errors on unmocked routes.
+
+### Changed
+- **Phase 0B — Vitest Isolation**:
+  - Updated `frontend/tests/setup.ts` to clear `localStorage` and restore all Vitest mocks in `beforeEach` for cross-test isolation.
+
+---
+
 ## [Unreleased] - 2026-09-22 01:26:00 UTC+05:30
 
 ### Added
