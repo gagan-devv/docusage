@@ -1,11 +1,20 @@
-import os
+import asyncio
 import json
-import re
-import time
 import logging
-from typing import Dict, Any, Optional, List
+import os
+import re
+from typing import Any, Dict, List, Optional
+
+import httpx
 from huggingface_hub import InferenceClient
+
 from src.backend.app.config import settings
+from src.backend.app.services.provider_manager import (
+    get_active_setting,
+    is_safe_ollama_url,
+)
+from src.backend.app.utils.db import get_db_connection, release_db_connection
+from src.backend.app.utils.security import decrypt_api_key
 
 logger = logging.getLogger("docusage.llm")
 
@@ -15,11 +24,50 @@ FALLBACK_MODELS = [
     "Qwen/Qwen2.5-72B-Instruct",
 ]
 
+JSON_SYSTEM_SUFFIX = (
+    "\n\nIMPORTANT: You must respond ONLY with a valid JSON object matching the "
+    "requested schema. Do not include markdown preamble."
+)
+
+
+class LLMUnavailableError(RuntimeError):
+    """Raised when no LLM provider is configured or the provider is unreachable."""
+
+
+class LLMResponseError(RuntimeError):
+    """Raised when the LLM returns an empty or non-JSON response."""
+
+
+def _get_active_decrypted_api_key() -> str:
+    """Fetch and decrypt the API key for the active user_settings row."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT encrypted_api_key FROM user_settings WHERE is_active = TRUE LIMIT 1"
+        )
+        row = cursor.fetchone()
+        cursor.close()
+        if not row or not row[0]:
+            return ""
+        return decrypt_api_key(row[0])
+    except Exception as exc:
+        logger.warning("Failed to read active provider API key: %s", exc)
+        return ""
+    finally:
+        if conn is not None:
+            release_db_connection(conn)
+
 
 class HFInferenceService:
     def __init__(self, token: Optional[str] = None, default_model: Optional[str] = None):
         self.token = token or settings.hf_token or os.environ.get("HF_TOKEN", "")
-        self.default_model = default_model or settings.hf_model_name or "meta-llama/Llama-3.1-8B-Instruct"
+        self.default_model = (
+            default_model
+            or settings.hf_model_name
+            or "meta-llama/Llama-3.1-8B-Instruct"
+        )
         self._client: Optional[InferenceClient] = None
         if self.token:
             try:
@@ -29,60 +77,235 @@ class HFInferenceService:
 
     @property
     def client(self) -> Optional[InferenceClient]:
-        if self._client is None and self.token:
+        token = self.token or settings.hf_token or os.environ.get("HF_TOKEN", "")
+        if self._client is None and token:
             try:
-                self._client = InferenceClient(token=self.token, timeout=30.0)
+                self._client = InferenceClient(token=token, timeout=30.0)
             except Exception as e:
                 logger.warning(f"Failed to initialize HF InferenceClient: {e}")
         return self._client
 
     def _extract_json(self, raw_text: str) -> Dict[str, Any]:
-        """Extract and parse valid JSON from LLM output (supporting markdown fences)."""
-        text = raw_text.strip()
-        # Look for markdown code fence ```json ... ``` or ``` ... ```
-        fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text, re.DOTALL | re.IGNORECASE)
-        if fence_match:
-            candidate = fence_match.group(1).strip()
-            try:
-                return json.loads(candidate)
-            except json.JSONDecodeError:
-                pass
+        """Extract and parse a valid JSON object (dict) from LLM output."""
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            raise LLMResponseError("Non-JSON response")
 
-        # Try to find the outermost JSON object {...}
+        text = raw_text.strip()
+        candidates: List[str] = []
+
+        fence_match = re.search(
+            r"```(?:json)?\s*([\s\S]*?)\s*```", text, re.DOTALL | re.IGNORECASE
+        )
+        if fence_match:
+            candidates.append(fence_match.group(1).strip())
+
         first_brace = text.find("{")
         last_brace = text.rfind("}")
         if first_brace != -1 and last_brace != -1 and last_brace > first_brace:
-            candidate = text[first_brace:last_brace + 1]
+            candidates.append(text[first_brace : last_brace + 1])
+
+        candidates.append(text)
+        candidates.append(re.sub(r",\s*([\]}])", r"\1", text))
+
+        for candidate in candidates:
             try:
-                return json.loads(candidate)
+                parsed = json.loads(candidate)
             except json.JSONDecodeError:
-                pass
+                continue
+            if isinstance(parsed, dict):
+                return parsed
 
-        # Direct parse attempt
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            pass
+        raise LLMResponseError("Non-JSON response")
 
-        # Try removing trailing commas
-        cleaned = re.sub(r",\s*([\]}])", r"\1", text)
-        try:
-            return json.loads(cleaned)
-        except json.JSONDecodeError:
-            pass
+    async def _invoke_http_provider(
+        self,
+        provider: str,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int,
+        temperature: float,
+        active_setting: Dict[str, Any],
+    ) -> str:
+        """Invoke configured HTTP-based LLM provider and return raw text content."""
+        full_system = f"{system_prompt}{JSON_SYSTEM_SUFFIX}"
 
-        # Markdown bullet / key-value fallback parser (e.g. **Status:** Deviation)
-        kv_pairs = re.findall(r"\*?\*?([A-Za-z0-9_ ]+)\*?\*?:\s*(.+)", text)
-        if kv_pairs:
-            result = {}
-            for k, v in kv_pairs:
-                key = k.strip().lower().replace(" ", "_")
-                val = v.strip().strip('"').strip("'")
-                result[key] = val
-            if result:
-                return result
+        if provider == "openai":
+            api_key = active_setting.get("api_key") or _get_active_decrypted_api_key()
+            if not api_key:
+                raise LLMUnavailableError("OpenAI API key is not configured.")
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.post(
+                    "https://api.openai.com/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": model,
+                        "messages": [
+                            {"role": "system", "content": full_system},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        "max_tokens": max_tokens,
+                        "temperature": temperature,
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                return data["choices"][0]["message"]["content"]
 
-        raise ValueError(f"Unable to parse valid JSON or structured output from LLM: {text[:200]}")
+        if provider == "anthropic":
+            api_key = active_setting.get("api_key") or _get_active_decrypted_api_key()
+            if not api_key:
+                raise LLMUnavailableError("Anthropic API key is not configured.")
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.post(
+                    "https://api.anthropic.com/v1/messages",
+                    headers={
+                        "x-api-key": api_key,
+                        "anthropic-version": "2023-06-01",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": model,
+                        "system": full_system,
+                        "messages": [{"role": "user", "content": user_prompt}],
+                        "max_tokens": max_tokens,
+                        "temperature": temperature,
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                return data["content"][0]["text"]
+
+        if provider == "gemini":
+            api_key = active_setting.get("api_key") or _get_active_decrypted_api_key()
+            if not api_key:
+                raise LLMUnavailableError("Gemini API key is not configured.")
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model}:generateContent"
+            )
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.post(
+                    url,
+                    headers={
+                        "x-goog-api-key": api_key,
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "system_instruction": {"parts": [{"text": full_system}]},
+                        "contents": [{"parts": [{"text": user_prompt}]}],
+                        "generationConfig": {
+                            "temperature": temperature,
+                            "maxOutputTokens": max_tokens,
+                            "responseMimeType": "application/json",
+                        },
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                return data["candidates"][0]["content"]["parts"][0]["text"]
+
+        if provider == "ollama":
+            base_url = (
+                active_setting.get("ollama_base_url")
+                or settings.ollama_base_url
+                or ""
+            ).strip()
+            if not base_url or not is_safe_ollama_url(base_url):
+                raise LLMUnavailableError(
+                    "Ollama base URL is missing or disallowed."
+                )
+            url = f"{base_url.rstrip('/')}/api/chat"
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.post(
+                    url,
+                    headers={"Content-Type": "application/json"},
+                    json={
+                        "model": model,
+                        "messages": [
+                            {"role": "system", "content": full_system},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        "stream": False,
+                        "format": "json",
+                        "options": {
+                            "temperature": temperature,
+                            "num_predict": max_tokens,
+                        },
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                return data["message"]["content"]
+
+        raise LLMUnavailableError(f"Unsupported LLM provider: {provider}")
+
+    async def _invoke_hf_provider(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        model: Optional[str],
+        max_tokens: int,
+        temperature: float,
+    ) -> Dict[str, Any]:
+        """Invoke HuggingFace InferenceClient with retries and fail closed on error."""
+        if not self.client:
+            raise LLMUnavailableError(
+                "No LLM provider credentials configured (HF_TOKEN missing)."
+            )
+
+        target_models = (
+            [model]
+            if model
+            else [
+                "meta-llama/Llama-3.3-70B-Instruct",
+                "Qwen/Qwen2.5-72B-Instruct",
+                "meta-llama/Llama-3.1-8B-Instruct",
+            ]
+        )
+
+        last_error: Optional[Exception] = None
+        for current_model in target_models:
+            for attempt in range(2):
+                try:
+                    logger.info(
+                        "Invoking HF LLM (%s) attempt %s", current_model, attempt + 1
+                    )
+                    messages = [
+                        {
+                            "role": "system",
+                            "content": f"{system_prompt}{JSON_SYSTEM_SUFFIX}",
+                        },
+                        {"role": "user", "content": user_prompt},
+                    ]
+                    response = self.client.chat_completion(
+                        messages=messages,
+                        model=current_model,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                    )
+                    raw_content = response.choices[0].message.content
+                    if not raw_content:
+                        raise LLMResponseError("Non-JSON response")
+                    return self._extract_json(raw_content)
+                except LLMResponseError:
+                    raise
+                except Exception as exc:
+                    last_error = exc
+                    logger.warning(
+                        "HF LLM error on model %s (attempt %s): %s",
+                        current_model,
+                        attempt + 1,
+                        exc,
+                    )
+                    await asyncio.sleep(1.0 * (attempt + 1))
+
+        raise LLMUnavailableError(
+            f"All HF LLM inference attempts failed: {last_error}"
+        )
 
     async def generate_json(
         self,
@@ -92,108 +315,56 @@ class HFInferenceService:
         max_tokens: int = 1500,
         temperature: float = 0.1,
     ) -> Dict[str, Any]:
-        """Generate structured JSON response with retries and fallback models."""
-        target_models = [model] if model else [
-            "meta-llama/Llama-3.3-70B-Instruct",
-            "Qwen/Qwen2.5-72B-Instruct",
-            "meta-llama/Llama-3.1-8B-Instruct",
-        ]
-        
-        last_error = None
-        for current_model in target_models:
-            if not self.client:
-                break
+        """Generate structured JSON response from the active LLM provider, failing closed."""
+        try:
+            active_setting = await get_active_setting()
+        except Exception as exc:
+            logger.warning("Failed to load active provider setting: %s", exc)
+            active_setting = {}
 
+        provider = str(active_setting.get("provider") or "local").strip().lower()
+
+        if provider in ("openai", "anthropic", "gemini", "ollama"):
+            target_model = model or active_setting.get("selected_llm") or self.default_model
+            last_error: Optional[Exception] = None
             for attempt in range(2):
                 try:
-                    logger.info(f"Invoking HF LLM ({current_model}) attempt {attempt+1}")
-                    messages = [
-                        {"role": "system", "content": f"{system_prompt}\n\nIMPORTANT: You must respond ONLY with a valid JSON object matching the requested schema. Do not include markdown preamble."},
-                        {"role": "user", "content": user_prompt},
-                    ]
-                    
-                    response = self.client.chat_completion(
-                        messages=messages,
-                        model=current_model,
+                    raw_content = await self._invoke_http_provider(
+                        provider=provider,
+                        model=target_model,
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
                         max_tokens=max_tokens,
                         temperature=temperature,
+                        active_setting=active_setting,
                     )
-                    
-                    raw_content = response.choices[0].message.content
-                    if not raw_content:
-                        raise ValueError("Empty response received from LLM")
+                    return self._extract_json(raw_content)
+                except (LLMUnavailableError, LLMResponseError):
+                    raise
+                except Exception as exc:
+                    last_error = exc
+                    logger.warning(
+                        "Provider %s error on model %s (attempt %s): %s",
+                        provider,
+                        target_model,
+                        attempt + 1,
+                        exc,
+                    )
+                    await asyncio.sleep(1.0 * (attempt + 1))
+            raise LLMUnavailableError(
+                f"LLM provider '{provider}' failed after retries: {last_error}"
+            )
 
-                    parsed = self._extract_json(raw_content)
-                    return parsed
-                except Exception as e:
-                    last_error = e
-                    logger.warning(f"HF LLM error on model {current_model} (attempt {attempt+1}): {e}")
-                    time.sleep(1.0 * (attempt + 1))
-                    continue
+        if provider == "local":
+            return await self._invoke_hf_provider(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                model=model,
+                max_tokens=max_tokens,
+                temperature=temperature,
+            )
 
-        logger.warning(f"All HF LLM calls failed ({last_error}). Falling back to heuristic extraction.")
-        return self._heuristic_fallback(system_prompt, user_prompt)
-
-    def _heuristic_fallback(self, system_prompt: str, user_prompt: str) -> Dict[str, Any]:
-        """Deterministic heuristic fallback when HF API is unreachable or mock mode."""
-        prompt_lower = user_prompt.lower()
-        if "limitation of liability" in prompt_lower or "liability" in prompt_lower:
-            if "uncapped" in prompt_lower or "data breach" in prompt_lower:
-                return {
-                    "rule_name": "Limitation of Liability Cap",
-                    "status": "DEVIATION",
-                    "confidence_score": 0.88,
-                    "retrieval_grade": "CORRECT",
-                    "citations": [
-                        {
-                            "chunk_id": 1,
-                            "chunk_index": 0,
-                            "exact_quote": "uncapped for data breaches",
-                            "section_reference": "Section 8.2",
-                            "relevance_score": 0.90
-                        }
-                    ],
-                    "rationale": "Contract contains uncapped liability clause for data breaches violating the 2x contract value cap.",
-                    "suggested_redline": "Replace 'shall be uncapped' with 'shall not exceed two (2) times the annual contract value'."
-                }
-            elif "request for permission" in prompt_lower or "convention centre" in prompt_lower or "institution" in prompt_lower:
-                return {
-                    "rule_name": "Limitation of Liability Cap",
-                    "status": "MISSING_COVENANT",
-                    "confidence_score": 0.95,
-                    "retrieval_grade": "INCORRECT",
-                    "citations": [],
-                    "rationale": "No limitation of liability covenants exist in the uploaded document. The document is an institutional event permission request letter.",
-                    "suggested_redline": None
-                }
-            return {
-                "rule_name": "Limitation of Liability Cap",
-                "status": "SATISFIED",
-                "confidence_score": 0.85,
-                "retrieval_grade": "CORRECT",
-                "citations": [
-                    {
-                        "chunk_id": 1,
-                        "chunk_index": 0,
-                        "exact_quote": "total aggregate liability shall not exceed the fees paid",
-                        "section_reference": "Section 8.2",
-                        "relevance_score": 0.88
-                    }
-                ],
-                "rationale": "Liability cap conforms to standard policy limits.",
-                "suggested_redline": None
-            }
-        
-        # General default
-        return {
-            "rule_name": "Policy Covenant",
-            "status": "SATISFIED",
-            "confidence_score": 0.80,
-            "retrieval_grade": "CORRECT",
-            "citations": [],
-            "rationale": "Covenant evaluated successfully against contract context.",
-            "suggested_redline": None
-        }
+        raise LLMUnavailableError(f"Unsupported LLM provider: {provider}")
 
 
 # Global singleton instance

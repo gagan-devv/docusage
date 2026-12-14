@@ -9,6 +9,20 @@ and this project adheres to Semantic Versioning.
 
 ---
 
+## [Unreleased] - 2026-12-15 01:11:00 UTC+05:30
+
+### Added
+- **Phase 3B — LLM Provider Wiring & Fail-Closed Inference**:
+  - Exported `LLMUnavailableError` and `LLMResponseError` from `src/backend/app/services/llm.py` and added offline unit tests in `backend/tests/test_llm_service.py` (2/2 passing).
+
+### Changed
+- Wired `HFInferenceService.generate_json` to `get_active_setting()` and decrypted `user_settings` credentials/Ollama base URLs (`openai`, `anthropic`, `gemini`, `ollama`, and `HF_TOKEN`-backed HuggingFace inference).
+
+### Removed
+- Removed `_heuristic_fallback` from `HFInferenceService` and the non-JSON `Key: Value` parser fallback from `_extract_json` so unconfigured or malformed LLM responses fail closed instead of returning fabricated audit results.
+
+---
+
 ## [Unreleased] - 2026-12-15 01:07:00 UTC+05:30
 
 ### Security
