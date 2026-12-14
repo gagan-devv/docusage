@@ -9,6 +9,25 @@ and this project adheres to Semantic Versioning.
 
 ---
 
+## [Unreleased] - 2026-12-15 01:13:00 UTC+05:30
+
+### Changed
+- **Phase 3C — CRAG Pipeline, Jev Confidence Routing & `sanitize_citations`**:
+  - Widened `CRAGCitation.chunk_id` to `Optional[Union[int, str]]` for UUID `parent_documents.id` support, added `normalize_citation_whitespace` (`\xa0`, `\u200b`, whitespace run collapsing), removed the 4-word prefix fallback and cross-chunk concatenation, enforced per-chunk matching with `chunk_index` hint prioritization, rejected trivial/malformed quotes, clamped `relevance_score` to `[0.0, 1.0]`, and deduplicated on `(chunk_index, normalized_quote.lower())`.
+  - Updated `execute_crag_audit_pipeline` to pass `rule.get("query", r_name)` to `multi_vector_retriever.retrieve_clauses` when `settings.enable_multi_vector` and `contract_id` are set.
+  - Added reusable `httpx.AsyncClient` lifecycle, strict choice validation (`CORRECT` / `AMBIGUOUS` / `INCORRECT`), and `>= 0.60` confidence gating in `_grade_with_jev` to escalate to `grade_retrieval_quality` on low confidence, unknown choice, non-200 HTTP, or error.
+
+### Security
+- **Fail-Closed CRAG Grading, Auditing, Classification & Refinement**:
+  - Added typed `CRAGGradingError`, `CRAGAuditError`, `PolicyClassificationError`, and `RefinementError`.
+  - `grade_retrieval_quality` and `filter_and_recompose_chunks` now reject unknown grades, preserve `<= 0.0` confidence and empty `AMBIGUOUS` indices, deduplicate indices, and raise `CRAGGradingError` on LLM/validation errors or all-out-of-bounds indices.
+  - `audit_covenant_crag` now downgrades `SATISFIED` with zero verified citations to `UNVERIFIED_COVENANT` and fails closed with `status="AUDIT_ERROR"` on unknown status or exception.
+  - `classify_contract_type` wraps `sample_text[:1500]` in `<contract_sample>` delimiters, validates `recommended_policy_id` against `available_policies`, and raises `PolicyClassificationError` on failure.
+  - `refine_findings_with_feedback` removes the `"waive"` substring heuristic auto-waiver fallback, validates statuses, preserves omitted rules, and raises `RefinementError` on failure.
+  - Verified with 21/21 deterministic offline tests in `backend/tests/test_crag_pipeline.py` and `backend/tests/test_crag_jev.py`.
+
+---
+
 ## [Unreleased] - 2026-12-15 01:11:00 UTC+05:30
 
 ### Added

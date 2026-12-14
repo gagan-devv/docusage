@@ -1,7 +1,9 @@
 import json
+import math
+import re
 import asyncio
 import logging
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Union
 import httpx
 from pydantic import BaseModel, Field
 from src.backend.app.config import settings
@@ -10,8 +12,55 @@ from src.backend.app.services.llm import hf_service
 logger = logging.getLogger("docusage.crag")
 
 
+class CRAGGradingError(Exception):
+    """Raised when CRAG retrieval quality grading fails or returns invalid data."""
+
+
+class CRAGAuditError(Exception):
+    """Raised when CRAG covenant auditing fails closed."""
+
+
+class PolicyClassificationError(Exception):
+    """Raised when contract policy classification fails or returns an invalid policy."""
+
+
+class RefinementError(Exception):
+    """Raised when counsel feedback refinement fails or returns invalid findings."""
+
+
+_ALLOWED_GRADES = frozenset({"CORRECT", "AMBIGUOUS", "INCORRECT"})
+_ALLOWED_AUDIT_STATUSES = frozenset({"SATISFIED", "DEVIATION", "MISSING_COVENANT", "NOT_APPLICABLE"})
+_ALLOWED_REFINED_STATUSES = frozenset({
+    "SATISFIED",
+    "DEVIATION",
+    "MISSING_COVENANT",
+    "WAIVED_BY_COUNSEL",
+    "NOT_APPLICABLE",
+    "UNVERIFIED_COVENANT",
+    "AUDIT_ERROR",
+})
+
+_jev_client: Optional[httpx.AsyncClient] = None
+
+
+def _get_jev_client() -> httpx.AsyncClient:
+    """Return a reusable httpx.AsyncClient for Jev grading requests."""
+    global _jev_client
+    if _jev_client is None or _jev_client.is_closed:
+        _jev_client = httpx.AsyncClient(timeout=1.5)
+    return _jev_client
+
+
+def normalize_citation_whitespace(text: str) -> str:
+    """Normalize non-breaking spaces, zero-width spaces, and whitespace runs for citation matching."""
+    if not isinstance(text, str):
+        return ""
+    cleaned = text.replace("\xa0", " ").replace("\u200b", "")
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 class CRAGCitation(BaseModel):
-    chunk_id: Optional[int] = None
+    chunk_id: Optional[Union[int, str]] = None
     chunk_index: int = 0
     exact_quote: str
     section_reference: str = "Unspecified Section"
@@ -133,34 +182,50 @@ async def _grade_with_jev(
     endpoint = f"{base_url}/systemone" if not base_url.endswith("/systemone") else base_url
 
     try:
-        async with httpx.AsyncClient(timeout=1.5) as client:
-            resp = await client.post(
-                endpoint,
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json=payload
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                answer = data.get("answers", {}).get("retrieval_grade") or data.get("choices", {}).get("retrieval_grade", {})
-                grade = str(answer.get("choice", "CORRECT")).upper()
-                if grade not in ("CORRECT", "AMBIGUOUS", "INCORRECT"):
-                    grade = "CORRECT"
+        client = _get_jev_client()
+        resp = await client.post(
+            endpoint,
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json=payload
+        )
+        if resp.status_code != 200:
+            logger.warning(f"Jev API returned status {resp.status_code}, escalating to LLM")
+            return None
 
-                conf = float(answer.get("confidence") if answer.get("confidence") is not None else answer.get("probability", 0.9))
-                conf = min(1.0, max(0.1, conf))
-                relevant_indices = [] if grade == "INCORRECT" else list(range(len(chunks)))
+        data = resp.json()
+        if not isinstance(data, dict):
+            return None
+        answer = data.get("answers", {}).get("retrieval_grade") or data.get("choices", {}).get("retrieval_grade")
+        if not isinstance(answer, dict):
+            return None
 
-                return CRAGEvaluationResult(
-                    rule_name=rule_name,
-                    retrieval_grade=grade,
-                    confidence=conf,
-                    relevant_chunk_indices=relevant_indices,
-                    reasoning=f"System 1 Jev decision: {grade} (calibrated confidence: {conf:.2f})"
-                )
-            else:
-                logger.warning(f"Jev API returned status {resp.status_code}, falling back to LLM")
+        raw_choice = answer.get("choice")
+        if not isinstance(raw_choice, str):
+            return None
+        grade = raw_choice.strip().upper()
+        if grade not in _ALLOWED_GRADES:
+            logger.warning(f"Jev returned unknown choice '{raw_choice}', escalating to LLM")
+            return None
+
+        raw_conf = answer.get("confidence") if answer.get("confidence") is not None else answer.get("probability")
+        if raw_conf is None or isinstance(raw_conf, bool):
+            return None
+        conf = float(raw_conf)
+        if math.isnan(conf) or conf < 0.60:
+            logger.info(f"Jev confidence {conf} below 0.60 threshold, escalating to LLM")
+            return None
+        conf = min(1.0, conf)
+        relevant_indices = [] if grade == "INCORRECT" else list(range(len(chunks)))
+
+        return CRAGEvaluationResult(
+            rule_name=rule_name,
+            retrieval_grade=grade,
+            confidence=conf,
+            relevant_chunk_indices=relevant_indices,
+            reasoning=f"System 1 Jev decision: {grade} (calibrated confidence: {conf:.2f})"
+        )
     except Exception as e:
-        logger.warning(f"Jev grading request failed ({e}), falling back to LLM")
+        logger.warning(f"Jev grading request failed ({e}), escalating to LLM")
 
     return None
 
@@ -207,38 +272,53 @@ Grade the retrieval quality of these chunks for this rule."""
             system_prompt=GRADER_SYSTEM_PROMPT,
             user_prompt=user_prompt
         )
-        grade = str(raw_res.get("retrieval_grade", "CORRECT")).upper()
-        if grade not in ("CORRECT", "AMBIGUOUS", "INCORRECT"):
-            grade = "CORRECT"
+        if not isinstance(raw_res, dict):
+            raise CRAGGradingError("CRAG grader returned non-dict response")
 
-        conf = float(raw_res.get("confidence", 0.9))
-        if conf <= 0.0:
-            conf = 0.95 if grade == "INCORRECT" else 0.85
+        raw_grade = raw_res.get("retrieval_grade")
+        if not isinstance(raw_grade, str):
+            raise CRAGGradingError(f"Missing or non-string retrieval_grade: {raw_grade!r}")
+        grade = raw_grade.strip().upper()
+        if grade not in _ALLOWED_GRADES:
+            raise CRAGGradingError(f"Unknown retrieval_grade: {grade!r}")
+
+        raw_conf = raw_res.get("confidence", 0.9)
+        if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)):
+            raise CRAGGradingError(f"Invalid confidence value: {raw_conf!r}")
+        conf = float(raw_conf)
+        if math.isnan(conf):
+            raise CRAGGradingError("Confidence is NaN")
+        conf = min(1.0, max(0.0, conf))
 
         raw_indices = raw_res.get("relevant_chunk_indices", [])
-        indices = [int(i) for i in raw_indices if isinstance(i, (int, str)) and str(i).isdigit()]
+        if not isinstance(raw_indices, list):
+            raise CRAGGradingError("relevant_chunk_indices must be a list")
 
-        if grade == "INCORRECT":
-            final_indices = []
-        else:
-            final_indices = indices if indices else ([0] if chunks else [])
-        
+        seen_idx = set()
+        indices: List[int] = []
+        for i in raw_indices:
+            if isinstance(i, bool):
+                continue
+            if isinstance(i, int) or (isinstance(i, str) and i.isdigit()):
+                val = int(i)
+                if val not in seen_idx:
+                    seen_idx.add(val)
+                    indices.append(val)
+
+        final_indices = [] if grade == "INCORRECT" else indices
+
         return CRAGEvaluationResult(
             rule_name=rule_name,
             retrieval_grade=grade,
-            confidence=min(1.0, max(0.1, conf)),
+            confidence=conf,
             relevant_chunk_indices=final_indices,
             reasoning=str(raw_res.get("reasoning", "Graded by CRAG evaluator"))
         )
+    except CRAGGradingError:
+        raise
     except Exception as e:
-        logger.warning(f"CRAG grader exception: {e}")
-        return CRAGEvaluationResult(
-            rule_name=rule_name,
-            retrieval_grade="CORRECT",
-            confidence=0.75,
-            relevant_chunk_indices=[0] if chunks else [],
-            reasoning="Evaluated with default fallback"
-        )
+        logger.error(f"CRAG grader failed closed for '{rule_name}': {e}")
+        raise CRAGGradingError(f"CRAG grading failed for '{rule_name}': {e}") from e
 
 
 def filter_and_recompose_chunks(
@@ -248,52 +328,122 @@ def filter_and_recompose_chunks(
     """Filter out noise chunks, keeping only verified relevant chunks."""
     if eval_result.retrieval_grade == "INCORRECT":
         return []
-    
+
     if not eval_result.relevant_chunk_indices:
         return chunks
 
+    seen = set()
     filtered = []
     for idx in eval_result.relevant_chunk_indices:
+        if idx in seen:
+            continue
+        seen.add(idx)
         if 0 <= idx < len(chunks):
             filtered.append(chunks[idx])
 
-    return filtered if filtered else chunks
+    if not filtered:
+        raise CRAGGradingError(
+            f"All relevant_chunk_indices {eval_result.relevant_chunk_indices} are out of bounds for {len(chunks)} chunks"
+        )
+
+    return filtered
+
+
+def _coerce_chunk_id(raw_id: Any) -> Optional[Union[int, str]]:
+    if raw_id is None or isinstance(raw_id, bool):
+        return None
+    if isinstance(raw_id, (int, str)):
+        return raw_id
+    return str(raw_id)
+
+
+def _clamp_score(raw_score: Any, default: float = 0.9) -> float:
+    if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+        return default
+    val = float(raw_score)
+    if math.isnan(val) or math.isinf(val):
+        return default
+    return min(1.0, max(0.0, val))
 
 
 def sanitize_citations(citations: List[Dict[str, Any]], chunks: List[Dict[str, Any]]) -> List[CRAGCitation]:
-    """Ensure cited exact quotes actually exist verbatim inside source chunks to guarantee zero hallucination."""
-    all_chunks_text = " ".join([c.get("text", "") for c in chunks])
-    verified = []
-    
+    """Ensure cited exact quotes actually exist verbatim inside individual source chunks."""
+    if not isinstance(citations, list) or not isinstance(chunks, list):
+        return []
+
+    normalized_chunks: List[tuple[int, Dict[str, Any], str]] = []
+    for idx, chunk in enumerate(chunks):
+        if isinstance(chunk, dict) and isinstance(chunk.get("text"), str):
+            normalized_chunks.append((idx, chunk, normalize_citation_whitespace(chunk["text"])))
+
+    if not normalized_chunks:
+        return []
+
+    chunk_by_idx = {idx: (chunk, norm_text) for idx, chunk, norm_text in normalized_chunks}
+    verified: List[CRAGCitation] = []
+    seen_keys: set[tuple[int, str]] = set()
+
     for cit in citations:
         if not isinstance(cit, dict):
             continue
-        quote = cit.get("exact_quote", "").strip()
-        if not quote:
+        raw_quote = cit.get("exact_quote")
+        if not isinstance(raw_quote, str):
             continue
-            
-        # Verify quote substring in source text (case-insensitive fuzzy or exact)
-        if quote.lower() in all_chunks_text.lower():
-            verified.append(CRAGCitation(
-                chunk_id=cit.get("chunk_id"),
-                chunk_index=int(cit.get("chunk_index", 0)),
-                exact_quote=quote,
-                section_reference=cit.get("section_reference", "Contract Section"),
-                relevance_score=float(cit.get("relevance_score", 0.9))
-            ))
-        else:
-            # If quote is partially paraphrased, attempt to find best matching sentence
-            words = quote.split()
-            if len(words) >= 4:
-                prefix = " ".join(words[:4])
-                if prefix.lower() in all_chunks_text.lower():
-                    verified.append(CRAGCitation(
-                        chunk_id=cit.get("chunk_id"),
-                        chunk_index=int(cit.get("chunk_index", 0)),
-                        exact_quote=quote,
-                        section_reference=cit.get("section_reference", "Contract Section"),
-                        relevance_score=float(cit.get("relevance_score", 0.8))
-                    ))
+
+        stripped_quote = raw_quote.strip()
+        norm_quote = normalize_citation_whitespace(stripped_quote)
+        if not norm_quote:
+            continue
+
+        norm_quote_lower = norm_quote.lower()
+        tokens = re.findall(r"[A-Za-z0-9]+", norm_quote)
+        is_trivial = len(norm_quote) < 8 or len(tokens) < 2
+
+        candidate_order: List[int] = []
+        hint = cit.get("chunk_index")
+        if isinstance(hint, int) and not isinstance(hint, bool) and hint in chunk_by_idx:
+            candidate_order.append(hint)
+        for idx, _, _ in normalized_chunks:
+            if idx != hint:
+                candidate_order.append(idx)
+
+        matched_idx: Optional[int] = None
+        matched_chunk: Optional[Dict[str, Any]] = None
+        for idx in candidate_order:
+            chunk, norm_chunk = chunk_by_idx[idx]
+            if is_trivial:
+                if len(norm_chunk) < 8 and norm_quote_lower == norm_chunk.lower():
+                    matched_idx = idx
+                    matched_chunk = chunk
+                    break
+            elif norm_quote_lower in norm_chunk.lower():
+                matched_idx = idx
+                matched_chunk = chunk
+                break
+
+        if matched_idx is None or matched_chunk is None:
+            continue
+
+        dedup_key = (matched_idx, norm_quote_lower)
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+
+        raw_id = matched_chunk.get("id") if matched_chunk.get("id") is not None else cit.get("chunk_id")
+        raw_sec = cit.get("section_reference")
+        sec_ref = (
+            raw_sec.strip()
+            if isinstance(raw_sec, str) and raw_sec.strip()
+            else (matched_chunk.get("section_header") or "Contract Section")
+        )
+
+        verified.append(CRAGCitation(
+            chunk_id=_coerce_chunk_id(raw_id),
+            chunk_index=matched_idx,
+            exact_quote=stripped_quote,
+            section_reference=sec_ref,
+            relevance_score=_clamp_score(cit.get("relevance_score", 0.9)),
+        ))
 
     return verified
 
@@ -342,20 +492,28 @@ Audit this covenant against the verified chunks."""
             system_prompt=AUDITOR_SYSTEM_PROMPT,
             user_prompt=user_prompt
         )
+        if not isinstance(raw_res, dict):
+            raise CRAGAuditError("Auditor returned non-dict response")
 
-        status = str(raw_res.get("status", "SATISFIED")).upper()
-        if status not in ("SATISFIED", "DEVIATION", "MISSING_COVENANT"):
-            status = "SATISFIED"
+        raw_status = raw_res.get("status")
+        if not isinstance(raw_status, str):
+            raise CRAGAuditError(f"Missing or non-string status: {raw_status!r}")
+        status = raw_status.strip().upper()
+        if status not in _ALLOWED_AUDIT_STATUSES:
+            raise CRAGAuditError(f"Unknown audit status: {status!r}")
 
-        conf = float(raw_res.get("confidence_score", 0.88))
+        conf = _clamp_score(raw_res.get("confidence_score", 0.88), default=0.88)
         raw_citations = raw_res.get("citations", [])
-        
+
         # Guarantee Zero-Hallucination Invariant via citation verification
         verified_citations = sanitize_citations(raw_citations, chunks)
-        
+
+        # Require at least one verified citation to mark SATISFIED
+        if status == "SATISFIED" and not verified_citations:
+            status = "UNVERIFIED_COVENANT"
+
         # If model claimed DEVIATION but cited 0 real quotes, verify whether it's truly missing
         if status == "DEVIATION" and not verified_citations:
-            # Check if reason implies absence
             reason = str(raw_res.get("rationale", ""))
             if "not found" in reason.lower() or "missing" in reason.lower() or "no clause" in reason.lower():
                 status = "MISSING_COVENANT"
@@ -363,21 +521,21 @@ Audit this covenant against the verified chunks."""
         return CRAGFinding(
             rule_name=rule_name,
             status=status,
-            confidence_score=min(1.0, max(0.0, conf)),
+            confidence_score=conf,
             retrieval_grade=eval_result.retrieval_grade if eval_result else "CORRECT",
             citations=verified_citations,
             rationale=str(raw_res.get("rationale", f"Evaluated against {rule_name}")),
             suggested_redline=raw_res.get("suggested_redline")
         )
     except Exception as e:
-        logger.warning(f"CRAG auditor exception: {e}")
+        logger.error(f"CRAG auditor failed closed for '{rule_name}': {e}")
         return CRAGFinding(
             rule_name=rule_name,
-            status="SATISFIED",
-            confidence_score=0.75,
-            retrieval_grade="CORRECT",
+            status="AUDIT_ERROR",
+            confidence_score=0.0,
+            retrieval_grade=eval_result.retrieval_grade if eval_result else "CORRECT",
             citations=[],
-            rationale=f"Automated audit fallback for {rule_name}",
+            rationale=f"Audit failed closed for {rule_name}: {e}",
             suggested_redline=None
         )
 
@@ -398,16 +556,24 @@ async def execute_crag_audit_pipeline(
     async def audit_single_rule(rule: Dict[str, Any]) -> CRAGFinding:
         async with sem:
             r_name = rule.get("name", "rule")
+            r_query = rule.get("query", r_name)
             contract_id = contract_metadata.get("contract_id") if contract_metadata else None
-            
+
             if settings.enable_multi_vector and contract_id:
                 from src.backend.app.services.multi_vector_retriever import multi_vector_retriever
                 raw_chunks_dicts = await multi_vector_retriever.retrieve_clauses(
-                    query=r_name,
+                    query=r_query,
                     contract_id=contract_id,
                     top_k=5
                 )
-                raw_chunks = [{"id": c.get("id"), "text": c["text"]} for c in raw_chunks_dicts]
+                raw_chunks = [
+                    {
+                        "id": c.get("id"),
+                        "text": c["text"],
+                        "section_header": c.get("section_header"),
+                    }
+                    for c in raw_chunks_dicts
+                ]
             else:
                 raw_chunks = candidate_chunks_by_rule.get(r_name, [])
             
@@ -480,12 +646,16 @@ async def classify_contract_type(
     available_policies: List[Dict[str, Any]]
 ) -> Dict[str, Any]:
     """Classify contract and recommend the optimal policy."""
+    if not available_policies:
+        raise PolicyClassificationError("No available policies provided for classification")
+
+    valid_policy_ids = {p.get("id") for p in available_policies if p.get("id") is not None}
     policies_text = "\n".join([
         f"- Policy ID {p.get('id', i+1)}: '{p.get('name')}' (Rules: {', '.join([r.get('name', '') for r in p.get('rules', [])])})"
         for i, p in enumerate(available_policies)
     ])
 
-    user_prompt = f"DOCUMENT INTRODUCTORY TEXT:\n```\n{sample_text[:1500]}\n```"
+    user_prompt = f"DOCUMENT INTRODUCTORY TEXT:\n<contract_sample>\n{sample_text[:1500]}\n</contract_sample>"
     sys_prompt = CLASSIFIER_SYSTEM_PROMPT.replace("{policies_text}", policies_text)
 
     try:
@@ -493,25 +663,26 @@ async def classify_contract_type(
             system_prompt=sys_prompt,
             user_prompt=user_prompt
         )
+        if not isinstance(res, dict):
+            raise PolicyClassificationError("Classifier returned non-dict response")
+
         rec_id = res.get("recommended_policy_id")
-        if not rec_id and available_policies:
-            rec_id = available_policies[0].get("id", 1)
+        if isinstance(rec_id, bool) or not isinstance(rec_id, int) or rec_id not in valid_policy_ids:
+            raise PolicyClassificationError(
+                f"Classifier returned invalid recommended_policy_id: {rec_id!r}"
+            )
 
         return {
             "document_type": res.get("document_type", "General Agreement"),
-            "recommended_policy_id": int(rec_id) if rec_id else 1,
-            "confidence": float(res.get("confidence", 0.9)),
+            "recommended_policy_id": rec_id,
+            "confidence": _clamp_score(res.get("confidence", 0.9), default=0.9),
             "summary": res.get("summary", "Document analyzed")
         }
+    except PolicyClassificationError:
+        raise
     except Exception as e:
-        logger.warning(f"Classification fallback exception: {e}")
-        default_id = available_policies[0].get("id", 1) if available_policies else 1
-        return {
-            "document_type": "Contract",
-            "recommended_policy_id": default_id,
-            "confidence": 0.7,
-            "summary": "Document auto-assigned to default policy."
-        }
+        logger.error(f"Policy classification failed: {e}")
+        raise PolicyClassificationError(f"Policy classification failed: {e}") from e
 
 
 async def refine_findings_with_feedback(
@@ -532,49 +703,56 @@ async def refine_findings_with_feedback(
             system_prompt=REFINEMENT_SYSTEM_PROMPT,
             user_prompt=user_prompt
         )
-        refined_list = []
-        raw_refined = res.get("refined_findings", [])
+        if not isinstance(res, dict):
+            raise RefinementError("Refinement LLM returned non-dict response")
+
+        raw_refined = res.get("refined_findings")
+        if not isinstance(raw_refined, list):
+            raise RefinementError("refined_findings must be a list")
+
+        orig_by_name = {f.rule_name: f for f in current_findings}
+        refined_by_name: Dict[str, CRAGFinding] = {}
 
         for rf in raw_refined:
-            rule_n = rf.get("rule_name", "Policy Covenant")
-            # Find original citations to preserve
-            orig = next((f for f in current_findings if f.rule_name == rule_n), None)
+            if not isinstance(rf, dict):
+                raise RefinementError("Refined finding item must be a dict")
+            rule_n = rf.get("rule_name")
+            if not isinstance(rule_n, str) or not rule_n.strip():
+                raise RefinementError("Refined finding missing rule_name")
+
+            raw_status = rf.get("status")
+            if not isinstance(raw_status, str) or raw_status.strip().upper() not in _ALLOWED_REFINED_STATUSES:
+                raise RefinementError(f"Invalid refined finding status: {raw_status!r}")
+            status = raw_status.strip().upper()
+
+            orig = orig_by_name.get(rule_n)
             orig_citations = orig.citations if orig else []
 
-            refined_list.append(CRAGFinding(
+            refined_by_name[rule_n] = CRAGFinding(
                 rule_name=rule_n,
-                status=rf.get("status", "SATISFIED"),
-                confidence_score=float(rf.get("confidence_score", 0.9)),
-                retrieval_grade=rf.get("retrieval_grade", "CORRECT"),
+                status=status,
+                confidence_score=_clamp_score(rf.get("confidence_score", 0.9), default=0.9),
+                retrieval_grade=rf.get("retrieval_grade", orig.retrieval_grade if orig else "CORRECT"),
                 citations=orig_citations,
                 rationale=rf.get("rationale", "Refined with counsel feedback."),
                 suggested_redline=rf.get("suggested_redline")
-            ))
+            )
 
-        recalc_risk = float(res.get("recalculated_risk_score", 0.0))
+        # Preserve any original findings omitted by the LLM
+        final_findings: List[CRAGFinding] = []
+        for orig in current_findings:
+            final_findings.append(refined_by_name.pop(orig.rule_name, orig))
+        final_findings.extend(refined_by_name.values())
+
+        recalc_risk = _clamp_score(res.get("recalculated_risk_score", 0.0), default=0.0)
         return {
-            "findings": refined_list if refined_list else current_findings,
-            "risk_score": max(0.0, min(1.0, recalc_risk)),
+            "findings": final_findings,
+            "risk_score": recalc_risk,
             "counsel_notes": res.get("counsel_notes", "Feedback applied.")
         }
+    except RefinementError:
+        raise
     except Exception as e:
-        logger.warning(f"Refinement fallback exception: {e}")
-        # Fallback waiver logic
-        refined = []
-        for f in current_findings:
-            if "waive" in human_feedback.lower() and (f.rule_name.lower() in human_feedback.lower() or f.status == "DEVIATION"):
-                f_copy = f.model_copy()
-                f_copy.status = "WAIVED_BY_COUNSEL"
-                f_copy.rationale = f"{f.rationale} (Waived by counsel: {human_feedback})"
-                refined.append(f_copy)
-            else:
-                refined.append(f)
-
-        unresolved = [f for f in refined if f.status == "DEVIATION"]
-        new_risk = (len(unresolved) / max(len(refined), 1)) * 0.8
-        return {
-            "findings": refined,
-            "risk_score": new_risk,
-            "counsel_notes": "Heuristic fallback applied for counsel waivers."
-        }
+        logger.error(f"Refinement failed: {e}")
+        raise RefinementError(f"Findings refinement failed: {e}") from e
 

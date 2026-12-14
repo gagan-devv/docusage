@@ -117,3 +117,65 @@ def test_grade_retrieval_quality_integration():
             assert out.confidence == 0.91
 
     asyncio.run(_test())
+
+
+def test_jev_escalates_on_low_confidence_or_invalid_choice():
+    async def _test():
+        chunks = [{"id": 1, "text": "Neither party shall be liable for indirect damages."}]
+
+        # 1. Low confidence (< 0.60) returns None and escalates to grade_retrieval_quality
+        low_conf_resp = MagicMock()
+        low_conf_resp.status_code = 200
+        low_conf_resp.json.return_value = {
+            "answers": {
+                "retrieval_grade": {
+                    "type": "choice",
+                    "choice": "CORRECT",
+                    "confidence": 0.59,
+                }
+            }
+        }
+
+        with patch.object(settings, "enable_jev_grader", True), \
+             patch.object(settings, "typesafe_api_key", SecretStr("test_key_123")), \
+             patch.object(settings, "typesafe_base_url", "https://api.typesafe.ai/v1"), \
+             patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=low_conf_resp), \
+             patch("src.backend.app.services.crag.hf_service.generate_json", new_callable=AsyncMock, return_value={
+                 "retrieval_grade": "INCORRECT",
+                 "confidence": 0.92,
+                 "relevant_chunk_indices": [],
+                 "reasoning": "Escalated to LLM",
+             }) as mock_hf:
+            assert await _grade_with_jev("liability", "liability cap", chunks) is None
+            escalated = await grade_retrieval_quality({"name": "liability", "query": "liability cap"}, chunks)
+            assert escalated.retrieval_grade == "INCORRECT"
+            mock_hf.assert_awaited_once()
+
+        # 2. Unknown/missing choice returns None (never coerced to CORRECT)
+        bad_choice_resp = MagicMock()
+        bad_choice_resp.status_code = 200
+        bad_choice_resp.json.return_value = {
+            "answers": {
+                "retrieval_grade": {
+                    "type": "choice",
+                    "choice": "MAYBE",
+                    "confidence": 0.99,
+                }
+            }
+        }
+        with patch.object(settings, "enable_jev_grader", True), \
+             patch.object(settings, "typesafe_api_key", SecretStr("test_key_123")), \
+             patch.object(settings, "typesafe_base_url", "https://api.typesafe.ai/v1"), \
+             patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=bad_choice_resp):
+            assert await _grade_with_jev("liability", "liability cap", chunks) is None
+
+        # 3. Non-200 HTTP returns None
+        err_resp = MagicMock()
+        err_resp.status_code = 503
+        with patch.object(settings, "enable_jev_grader", True), \
+             patch.object(settings, "typesafe_api_key", SecretStr("test_key_123")), \
+             patch.object(settings, "typesafe_base_url", "https://api.typesafe.ai/v1"), \
+             patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=err_resp):
+            assert await _grade_with_jev("liability", "liability cap", chunks) is None
+
+    asyncio.run(_test())
