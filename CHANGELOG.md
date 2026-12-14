@@ -9,6 +9,20 @@ and this project adheres to Semantic Versioning.
 
 ---
 
+## [Unreleased] - 2026-12-15 00:36:00 UTC+05:30
+
+### Added
+- **Phase 0A — Backend Test Harness & Offline Fakes**:
+  - Added offline test harness in `backend/tests/conftest.py` forcing `DOCUSAGE_ENV=test` with `enable_jev_grader=False` and `mlflow_enabled=False`, and providing `fake_db_pool`, `fake_llm`, `fake_embedding_model`, and `fake_async_result` fixtures.
+  - Added deterministic offline fakes in `backend/tests/fakes.py` (`FakePGCursor`, `FakePGConnection`, `FakeDBPool` with `InFailedSqlTransaction` and `FOR UPDATE` tracking, `FakeLLMClient` failing loudly on unscripted prompts, `FakeEmbeddingModel` producing 768-dim normalized vectors, and `FakeAsyncResult`).
+
+### Changed
+- **Phase 0A — Pytest Config & Dependencies**:
+  - Unified `pytest.ini` and `backend/pytest.ini` to register the `integration` marker and resolve `src.backend.*` and `backend/tests` from both repository root and `backend/`.
+  - Updated `backend/requirements.txt` and `requirements.txt` with missing runtime and test dependencies (`anyio`, `pytest-asyncio`, `numpy`, `langgraph-checkpoint-postgres`, `psycopg[binary]`, `psycopg-pool`, `email-validator`).
+
+---
+
 ## [Unreleased] - 2026-12-15 00:33:00 UTC+05:30
 
 ### Added
