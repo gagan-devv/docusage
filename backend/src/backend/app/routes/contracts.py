@@ -1,6 +1,14 @@
 from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, Response, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from src.backend.app.services.contracts import save_contract, get_contract
+from src.backend.app.services.storage import (
+    StorageError,
+    StorageNotFoundError,
+    StorageTransientError,
+    content_type_for_extension,
+    open_contract_stream,
+    store_contract_file,
+)
 from src.backend.app.models.contracts import ContractCreate, ContractResponse, EvalResponse
 from src.backend.app.routes.auth import get_current_user, get_accessible_contract_id, get_admin_contract_id
 from src.backend.app.services.rbac import CurrentUser, check_contract_access
@@ -15,7 +23,9 @@ from src.backend.agents.analyzer import (
     ThreadNotFoundError,
 )
 from src.backend.agents.checkpointer import CheckpointStoreError
+import asyncio
 import re
+import tempfile
 import uuid
 import os
 
@@ -107,12 +117,10 @@ async def upload_contract(file: UploadFile = File(...), user: CurrentUser = Depe
     safe_name = f"{stem[:max_stem_len]}{ext}"
 
     contract_id = str(uuid.uuid4())
-    file_path = f"data/contracts/{contract_id}{ext}"
-
-    os.makedirs("data/contracts/", exist_ok=True)
     total_size = 0
+    tmp_fd, tmp_path = tempfile.mkstemp(suffix=ext)
     try:
-        with open(file_path, "wb") as f:
+        with os.fdopen(tmp_fd, "wb") as f:
             while True:
                 chunk = await file.read(UPLOAD_CHUNK_SIZE)
                 if not chunk:
@@ -124,15 +132,33 @@ async def upload_contract(file: UploadFile = File(...), user: CurrentUser = Depe
                         detail="File exceeds maximum allowed upload size (25MB)",
                     )
                 f.write(chunk)
-    except HTTPException:
-        if os.path.exists(file_path):
-            os.unlink(file_path)
-        raise
 
+        try:
+            storage_result = await asyncio.to_thread(
+                store_contract_file,
+                contract_id,
+                ext,
+                tmp_path,
+                file.content_type,
+            )
+        except StorageError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Contract object storage unavailable",
+            ) from exc
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+    file_path = storage_result.file_path
     contract = await save_contract(
         name=safe_name,
         file_path=file_path,
-        metadata={'size': total_size},
+        metadata={
+            "size": total_size,
+            "storage_backend": storage_result.backend,
+            "fallback_used": storage_result.fallback_used,
+        },
         contract_id=contract_id,
         org_id=user.org_id,
         created_by_user_id=user.id,
@@ -208,6 +234,30 @@ async def get_contract_by_id(contract_id: str = Depends(get_accessible_contract_
     if not contract:
         raise HTTPException(status_code=404, detail="Contract not found")
     return contract
+
+@router.get("/{contract_id}/download")
+async def download_contract(contract_id: str = Depends(get_accessible_contract_id)):
+    contract = await get_contract(contract_id)
+    if not contract:
+        raise HTTPException(status_code=404, detail="Contract not found")
+
+    try:
+        chunk_iter, content_length = await asyncio.to_thread(open_contract_stream, contract.file_path)
+    except StorageNotFoundError:
+        raise HTTPException(status_code=404, detail="Contract file not found in storage")
+    except PermissionError:
+        raise HTTPException(status_code=404, detail="Contract file path invalid")
+    except StorageTransientError:
+        raise HTTPException(status_code=503, detail="Contract storage temporarily unavailable")
+
+    ext = os.path.splitext(contract.name)[1].lower() or os.path.splitext(contract.file_path)[1].lower()
+    media_type = content_type_for_extension(ext)
+    safe_download_name = re.sub(r'[^A-Za-z0-9._ -]', "_", os.path.basename(contract.name or f"{contract.id}{ext}"))
+    headers = {"Content-Disposition": f'attachment; filename="{safe_download_name}"'}
+    if content_length is not None:
+        headers["Content-Length"] = str(content_length)
+
+    return StreamingResponse(chunk_iter, media_type=media_type, headers=headers)
 
 @router.get("/{contract_id}/evals", response_model=List[EvalResponse])
 async def get_evals_for_contract(contract_id: str = Depends(get_accessible_contract_id)):

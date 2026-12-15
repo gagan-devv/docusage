@@ -19,3 +19,11 @@ celery_app.conf.update(
     task_soft_time_limit=300,
     task_time_limit=600,
 )
+
+if settings.r2_auto_migrate_enabled:
+    celery_app.conf.beat_schedule = {
+        "migrate-local-contracts-to-r2": {
+            "task": "src.backend.worker.tasks.migrate_local_contracts_task",
+            "schedule": max(30, settings.r2_migration_interval_seconds),
+        }
+    }

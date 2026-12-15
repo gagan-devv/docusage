@@ -3,6 +3,12 @@ import logging
 import os
 from typing import Any
 from src.backend.worker.celery_app import celery_app
+from src.backend.app.config import settings
+from src.backend.app.services.storage import (
+    StorageTransientError,
+    materialize_contract_for_reading,
+    migrate_local_contracts_to_r2,
+)
 from src.backend.app.utils.file_processing import read_document_pages
 from src.backend.app.utils.helpers import hierarchical_chunk_document
 from src.backend.app.services.rag import generate_embeddings
@@ -24,15 +30,10 @@ def ingest_contract_with_parents(contract_id: Any, file_path: str) -> int:
     - Stores smaller overlapping child chunks (clauses) in clauses table with parent references
     - Idempotent on retry and updates contracts.ingestion_status
     """
-    base_dir = os.path.realpath("data/contracts")
-    target_path = os.path.realpath(file_path)
-    if not (target_path == base_dir or target_path.startswith(base_dir + os.sep)):
-        logger.error(f"Ingestion rejected: file path {file_path} resolves outside allowed contracts directory.")
-        raise PermissionError(f"File path {file_path} is outside allowed contracts directory.")
-
     conn = None
     try:
-        pages = read_document_pages(target_path)
+        with materialize_contract_for_reading(file_path) as target_path:
+            pages = read_document_pages(target_path)
 
         parent_documents = []
         parent_index_map = {}
@@ -163,8 +164,49 @@ def ingest_contract_with_parents(contract_id: Any, file_path: str) -> int:
         if conn is not None:
             release_db_connection(conn)
 
-@celery_app.task
+@celery_app.task(
+    autoretry_for=(StorageTransientError,),
+    retry_backoff=True,
+    max_retries=3,
+)
 def ingest_contract_task(contract_id: Any, file_path: str) -> int:
     return ingest_contract_with_parents(contract_id, file_path)
+
+
+@celery_app.task(name="src.backend.worker.tasks.migrate_local_contracts_task")
+def migrate_local_contracts_task() -> dict[str, Any]:
+    """Periodic task that moves locally stored fallback contracts to R2 when healthy."""
+    if not settings.r2_auto_migrate_enabled:
+        return {"status": "disabled"}
+
+    lock = None
+    try:
+        import redis
+
+        redis_client = redis.Redis(host=settings.redis_host, port=settings.redis_port, db=0)
+        lock = redis_client.lock("docusage:r2_migration_lock", timeout=240, blocking=False)
+        if not lock.acquire(blocking=False):
+            return {"status": "locked"}
+    except Exception as exc:
+        logger.debug("Proceeding without Redis migration lock: %s", exc)
+        lock = None
+
+    try:
+        summary = migrate_local_contracts_to_r2()
+        return {
+            "status": "ok" if summary.r2_healthy else "r2_unavailable",
+            "r2_healthy": summary.r2_healthy,
+            "scanned": summary.scanned,
+            "migrated": summary.migrated,
+            "skipped": summary.skipped,
+            "failed": summary.failed,
+        }
+    finally:
+        if lock is not None:
+            try:
+                lock.release()
+            except Exception:
+                pass
+
 
 ingest_contract = ingest_contract_with_parents
