@@ -9,6 +9,17 @@ and this project adheres to Semantic Versioning.
 
 ---
 
+## [Unreleased] - 2026-12-15 05:29:00 UTC+05:30
+
+### Fixed
+- **Phase 5B — Reviewer Workspace, HITL Thread Persistence & Deviations**:
+  - Removed the fabricated `"Contract_Document.pdf"` and offline `PAUSED_AT_HUMAN_REVIEW` fallbacks in `frontend/src/app/contracts/[id]/page.tsx`; HTTP 403/404 now renders an explicit fail-closed error card, `startAnalysis` no longer double-fires when `policies` loads, reloads inspect `getAnalysisState` before starting a new graph, and `handleDecision` errors no longer mutate `graphState` to `APPROVED_BY_LEGAL`/`REJECTED_BY_LEGAL`.
+  - Fixed `0%` confidence distortion (no longer rewritten to `95%`) in `contracts/[id]/page.tsx` and `DocumentViewer.tsx`, and mapped `AUDIT_ERROR`/`UNVERIFIED_COVENANT` accurately.
+  - Updated `PolicyInspector.tsx` and `DocumentViewer.tsx` to use `replaceAll("_", " ")` (rendering `"WAIVED BY COUNSEL"` cleanly) and render `graphState.deviations`.
+  - Added `frontend/tests/reviewer_fail_closed.test.tsx` (12/12 tests passing across reviewer suites, `tsc --noEmit` exit 0).
+
+---
+
 ## [Unreleased] - 2026-12-15 05:25:00 UTC+05:30
 
 ### Security

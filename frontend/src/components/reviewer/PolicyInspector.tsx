@@ -127,7 +127,7 @@ export const PolicyInspector: React.FC<PolicyInspectorProps> = ({
                             : "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/20"
                         }`}
                       >
-                        {f.status.replace("_", " ")}
+                        {f.status.replaceAll("_", " ")}
                       </span>
                     </div>
                   </div>
@@ -188,6 +188,29 @@ export const PolicyInspector: React.FC<PolicyInspectorProps> = ({
             </div>
           )}
         </div>
+
+        {/* Flagged Deviations */}
+        {graphState?.deviations && graphState.deviations.length > 0 && (
+          <div className="space-y-2 pt-2 border-t border-border">
+            <div className="text-[11px] font-mono text-amber-600 dark:text-amber-400 uppercase tracking-wide font-semibold">
+              Flagged Deviations ({graphState.deviations.length})
+            </div>
+            {graphState.deviations.map((dev, dIdx) => (
+              <div
+                key={dIdx}
+                className="p-2.5 rounded-lg bg-amber-500/5 border border-amber-500/20 space-y-1"
+              >
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-medium text-foreground">{dev.rule}</span>
+                  <span className="font-mono text-[9px] px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-700 dark:text-amber-300">
+                    {dev.risk}
+                  </span>
+                </div>
+                <p className="text-[11px] text-foreground-secondary">{dev.reason}</p>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </aside>
   );

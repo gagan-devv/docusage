@@ -184,7 +184,7 @@ export const DocumentViewer: React.FC<DocumentViewerProps> = ({
                       <div className="flex items-center space-x-2">
                         {clause.confidence !== undefined && clause.confidence !== null && (
                           <span className="text-[10px] font-mono text-foreground-secondary">
-                            Confidence: {clause.confidence > 0 ? (clause.confidence * 100).toFixed(0) : "95"}%
+                            Confidence: {(clause.confidence * 100).toFixed(0)}%
                           </span>
                         )}
                         <span
@@ -196,7 +196,7 @@ export const DocumentViewer: React.FC<DocumentViewerProps> = ({
                               : "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/20"
                           }`}
                         >
-                          {clause.type.replace("_", " ")}
+                          {clause.type.replaceAll("_", " ")}
                         </span>
                       </div>
                     </div>

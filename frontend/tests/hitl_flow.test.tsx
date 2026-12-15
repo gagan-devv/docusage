@@ -79,7 +79,7 @@ describe("Human-in-the-Loop (HITL) Reviewer Flow", () => {
     expect(screen.getByText("CRAG Compliance Inspector")).toBeInTheDocument();
     expect(screen.getByText("PAUSED_AT_HUMAN_REVIEW")).toBeInTheDocument();
     expect(screen.getByText("0.33")).toBeInTheDocument();
-    expect(screen.getByText("Limitation of Liability Cap")).toBeInTheDocument();
+    expect(screen.getAllByText("Limitation of Liability Cap").length).toBeGreaterThan(0);
   });
 
   it("handles Human Decision Dock approval action", async () => {

@@ -21,6 +21,7 @@ export default function ContractReviewPage() {
   const contractId = Array.isArray(rawId) ? rawId[0] : (rawId as string) || "";
 
   const [contract, setContract] = useState<Contract | null>(null);
+  const [contractError, setContractError] = useState<string | null>(null);
   const [clauses, setClauses] = useState<ContractClause[]>([]);
   const [policies, setPolicies] = useState<Policy[]>([]);
   const [selectedPolicyId, setSelectedPolicyId] = useState<number>(1);
@@ -85,6 +86,7 @@ export default function ContractReviewPage() {
 
   useEffect(() => {
     if (!contractId) return;
+    setContractError(null);
 
     // 1. Load contract details
     api
@@ -93,24 +95,13 @@ export default function ContractReviewPage() {
         if (c && c.id) {
           setContract(c);
         } else {
-          setContract({
-            id: contractId,
-            name: "Contract_Document.pdf",
-            file_path: `data/contracts/${contractId}.pdf`,
-            metadata: { size: 245000, pages: 1 },
-            created_at: new Date().toISOString(),
-          });
+          setContract(null);
+          setContractError("Contract not found.");
         }
       })
       .catch((err) => {
-        console.warn("Failed to fetch contract details, setting fallback:", err);
-        setContract({
-          id: contractId,
-          name: "Contract_Document.pdf",
-          file_path: `data/contracts/${contractId}.pdf`,
-          metadata: { size: 245000, pages: 1 },
-          created_at: new Date().toISOString(),
-        });
+        setContract(null);
+        setContractError(err?.message || "Failed to load contract.");
       });
 
     // 2. Load actual extracted document chunks
@@ -120,41 +111,58 @@ export default function ContractReviewPage() {
       .catch(() => setClauses([]));
   }, [contractId]);
 
-  // 3. Start or inspect LangGraph review session with selected policy
+  // 3. Start or resume LangGraph review session with selected policy
   useEffect(() => {
-    if (!contractId) return;
+    if (!contractId || !contract) return;
 
-    const activeThreadId = `contract-${contractId}-pol${selectedPolicyId}-session`;
+    const storageKey = `docusage_thread_${contractId}_pol${selectedPolicyId}`;
+    const savedThreadId =
+      typeof window !== "undefined" ? localStorage.getItem(storageKey) : null;
+    const activeThreadId =
+      savedThreadId || `contract-${contractId}-pol${selectedPolicyId}-session`;
     setThreadId(activeThreadId);
 
+    let cancelled = false;
+    (async () => {
+      try {
+        const existing = await api.getAnalysisState(activeThreadId);
+        if (!cancelled) {
+          setGraphState(existing.state);
+          setThreadId(existing.thread_id);
+        }
+        return;
+      } catch {
+        // No existing thread yet; start a fresh analysis session
+      }
+
+      try {
+        const res = await api.startAnalysis(contractId, selectedPolicyId, activeThreadId);
+        if (!cancelled) {
+          setGraphState(res.state);
+          setThreadId(res.thread_id);
+          if (typeof window !== "undefined" && res.thread_id) {
+            localStorage.setItem(storageKey, res.thread_id);
+          }
+        }
+      } catch (err: any) {
+        if (!cancelled) {
+          setNotice({
+            msg: err?.message || "Failed to initialize AI compliance analysis.",
+            type: "error",
+          });
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [contractId, contract, selectedPolicyId]);
+
+  useEffect(() => {
     const activePol = policies.find((p) => p.id === selectedPolicyId);
     if (activePol) setPolicy(activePol);
-
-    api
-      .startAnalysis(contractId, selectedPolicyId, activeThreadId)
-      .then((res) => {
-        setGraphState(res.state);
-      })
-      .catch(() => {
-        // Fallback default state for offline mode
-        setGraphState({
-          contract_id: contractId,
-          policy_id: selectedPolicyId,
-          thread_id: activeThreadId,
-          rules: activePol?.rules || [
-            { name: "Limitation of Liability Cap", query: "limitation of liability cap" },
-            { name: "Governing Law Jurisdiction", query: "governing law jurisdiction" },
-          ],
-          retrieved_clauses: {},
-          crag_findings: [],
-          deviations: [],
-          risk_score: 0.0,
-          status: "PAUSED_AT_HUMAN_REVIEW",
-          iteration_count: 1,
-          max_iterations: 3,
-        });
-      });
-  }, [contractId, selectedPolicyId, policies]);
+  }, [policies, selectedPolicyId]);
 
   const handleDecision = async (action: "approve" | "reject" | "revise", feedback?: string) => {
     if (!threadId) return;
@@ -173,27 +181,9 @@ export default function ContractReviewPage() {
         setNotice({ msg: "Contract rejected by legal counsel.", type: "error" });
       }
     } catch (err: any) {
-      setGraphState((prev) => {
-        if (!prev) return null;
-        const nextStatus =
-          action === "approve"
-            ? "APPROVED_BY_LEGAL"
-            : action === "reject"
-            ? "REJECTED_BY_LEGAL"
-            : "REFINING_WITH_FEEDBACK";
-
-        return {
-          ...prev,
-          status: nextStatus,
-          human_action: action,
-          human_feedback: feedback,
-          iteration_count: action === "revise" ? prev.iteration_count + 1 : prev.iteration_count,
-        };
-      });
-
       setNotice({
-        msg: `Decision '${action.toUpperCase()}' recorded (${feedback ? `Feedback: "${feedback}"` : "No comment"}).`,
-        type: action === "approve" ? "success" : action === "reject" ? "error" : "info",
+        msg: err?.message || `Failed to submit '${action.toUpperCase()}' decision.`,
+        type: "error",
       });
     } finally {
       setIsSubmitting(false);
@@ -206,18 +196,40 @@ export default function ContractReviewPage() {
       id: `finding-${idx}`,
       section: primaryCitation?.section_reference || finding.rule_name,
       text: primaryCitation?.exact_quote || finding.rationale,
-      type: finding.status === "DEVIATION"
+      type: finding.status === "DEVIATION" || finding.status === "AUDIT_ERROR"
         ? "DEVIATION"
-        : finding.status === "MISSING_COVENANT"
+        : finding.status === "MISSING_COVENANT" || finding.status === "UNVERIFIED_COVENANT"
         ? "MISSING_COVENANT"
         : "SATISFIED",
       ruleName: finding.rule_name,
-      confidence: finding.confidence_score && finding.confidence_score > 0 ? finding.confidence_score : 0.95,
+      confidence: typeof finding.confidence_score === "number" ? finding.confidence_score : 0,
       exactQuote: primaryCitation?.exact_quote,
       suggestedRedline: finding.suggested_redline,
       rationale: finding.rationale,
     };
   });
+
+  if (contractError) {
+    return (
+      <div className="min-h-screen flex flex-col bg-canvas text-foreground">
+        <Navbar />
+        <div className="flex-1 flex items-center justify-center p-6">
+          <div className="max-w-md w-full bg-surface border border-rose-500/30 rounded-xl p-6 text-center space-y-3">
+            <h2 className="text-sm font-semibold text-rose-600 dark:text-rose-400">
+              Unable to Open Contract
+            </h2>
+            <p className="text-xs font-mono text-foreground-secondary">{contractError}</p>
+            <Link
+              href="/contracts"
+              className="inline-block px-4 py-2 rounded-lg bg-foreground text-canvas text-xs font-medium"
+            >
+              Back to Contracts
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (!contract) {
     return (
