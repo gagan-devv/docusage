@@ -33,6 +33,15 @@ class Settings(BaseSettings):
         validation_alias="CORS_ORIGINS",
     )
     ollama_base_url: str = Field(default="http://localhost:11434", validation_alias="OLLAMA_BASE_URL")
+    storage_backend: str = Field(default="r2", validation_alias="STORAGE_BACKEND")
+    r2_fallback_enabled: bool = Field(default=True, validation_alias="R2_FALLBACK_ENABLED")
+    r2_auto_migrate_enabled: bool = Field(default=True, validation_alias="R2_AUTO_MIGRATE_ENABLED")
+    r2_migration_interval_seconds: int = Field(default=300, validation_alias="R2_MIGRATION_INTERVAL_SECONDS")
+    r2_account_id: str = Field(default="", validation_alias="R2_ACCOUNT_ID")
+    r2_access_key_id: SecretStr = Field(default=SecretStr(""), validation_alias="R2_ACCESS_KEY_ID")
+    r2_secret_access_key: SecretStr = Field(default=SecretStr(""), validation_alias="R2_SECRET_ACCESS_KEY")
+    r2_bucket_name: str = Field(default="docusage-contracts", validation_alias="R2_BUCKET_NAME")
+    r2_endpoint_url: str = Field(default="", validation_alias="R2_ENDPOINT_URL")
 
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),

@@ -175,16 +175,10 @@ async def list_contracts(
 
 
 def _safe_delete_contract_file(file_path: Optional[str]) -> None:
-    """Remove stored contract file only if it resolves within data/contracts/."""
-    if not file_path:
-        return
-    try:
-        contracts_dir = Path("data/contracts").resolve()
-        target = Path(file_path).resolve()
-        if target != contracts_dir and target.is_relative_to(contracts_dir) and target.is_file():
-            target.unlink(missing_ok=True)
-    except OSError:
-        pass
+    """Remove stored contract from R2 or local data/contracts/ directory."""
+    from src.backend.app.services.storage import delete_stored_contract
+
+    delete_stored_contract(file_path)
 
 
 async def delete_contract(contract_id: str) -> bool:

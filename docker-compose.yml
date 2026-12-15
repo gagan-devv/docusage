@@ -28,7 +28,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    command: celery -A src.backend.worker.celery_app worker --loglevel=info
+    command: celery -A src.backend.worker.celery_app worker -B -s /tmp/celerybeat-schedule --loglevel=info
     env_file:
       - .env
     volumes:
