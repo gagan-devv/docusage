@@ -1,7 +1,8 @@
 import io
 import json
-from datetime import datetime
-from typing import Dict, Any, Optional
+import uuid
+from datetime import datetime, timezone
+from typing import Dict, Any, Optional, List
 
 from html import escape
 from reportlab.lib.pagesizes import letter
@@ -10,97 +11,185 @@ from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable
 
 from src.backend.app.services.contracts import get_contract, get_contract_clauses_list
-from src.backend.app.services.policies import get_policy, DEFAULT_POLICIES
+from src.backend.app.services.policies import get_policy
 from src.backend.app.services.crag import execute_crag_audit_pipeline
-from src.backend.app.utils.metrics import contract_evaluations_total, audit_exports_total
+from src.backend.app.utils.db import get_db_connection, release_db_connection
+from src.backend.app.utils.metrics import audit_exports_total
 
 
-async def generate_audit_json_data(contract_id: str, policy_id: Optional[int] = 1) -> Dict[str, Any]:
+class ContractNotFoundError(LookupError):
+    """Raised when the requested contract does not exist."""
+
+
+class PolicyNotFoundError(LookupError):
+    """Raised when the requested policy does not exist."""
+
+
+class AuditIncompleteError(ValueError):
+    """Raised when a contract has no ingested clauses or no persisted audit result."""
+
+
+_SATISFIED_STATUSES = {"SATISFIED", "WAIVED_BY_COUNSEL"}
+_RISKY_STATUSES = {"DEVIATION", "MISSING_COVENANT", "UNVERIFIED_COVENANT", "AUDIT_ERROR"}
+
+
+async def get_persisted_audit_result(contract_id: str, policy_id: int) -> Optional[Dict[str, Any]]:
+    """Fetch the most recent persisted HitL/analysis thread result for (contract_id, policy_id)."""
+    try:
+        valid_uuid = str(uuid.UUID(str(contract_id)))
+    except (ValueError, AttributeError):
+        return None
+
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT status, last_result
+            FROM contract_analysis_threads
+            WHERE contract_id = %s AND policy_id = %s AND last_result IS NOT NULL
+            ORDER BY updated_at DESC
+            LIMIT 1
+            """,
+            (valid_uuid, policy_id),
+        )
+        row = cursor.fetchone()
+        cursor.close()
+    finally:
+        release_db_connection(conn)
+
+    if not row or row[1] is None:
+        return None
+
+    thread_status, raw_result = row[0], row[1]
+    if isinstance(raw_result, str):
+        raw_result = json.loads(raw_result)
+    if not isinstance(raw_result, dict):
+        return None
+
+    result = dict(raw_result)
+    if thread_status and not result.get("status"):
+        result["status"] = thread_status
+    return result
+
+
+def _normalize_finding(raw: Any) -> Dict[str, Any]:
+    """Normalize a CRAGFinding model or serialized dict into export JSON format."""
+    if hasattr(raw, "model_dump"):
+        data = raw.model_dump()
+    elif isinstance(raw, dict):
+        data = dict(raw)
+    else:
+        raise AuditIncompleteError("Invalid persisted audit finding format")
+
+    citations_list: List[Dict[str, Any]] = []
+    for c in data.get("citations") or []:
+        c_dict = c.model_dump() if hasattr(c, "model_dump") else dict(c)
+        citations_list.append({
+            "chunk_id": c_dict.get("chunk_id"),
+            "chunk_index": c_dict.get("chunk_index", 0),
+            "exact_quote": c_dict.get("exact_quote", ""),
+            "section_reference": c_dict.get("section_reference", ""),
+            "relevance_score": c_dict.get("relevance_score", 0.95),
+        })
+
+    return {
+        "rule_name": data.get("rule_name", "Rule"),
+        "status": str(data.get("status", "AUDIT_ERROR")),
+        "confidence_score": float(data.get("confidence_score", 0.0)),
+        "retrieval_grade": data.get("retrieval_grade", "AMBIGUOUS"),
+        "rationale": data.get("rationale", ""),
+        "suggested_redline": data.get("suggested_redline"),
+        "citations": citations_list,
+    }
+
+
+async def _build_audit_report_data(contract_id: str, policy_id: Optional[int] = 1) -> Dict[str, Any]:
+    """Assemble fail-closed audit report payload from persisted contract, policy, clauses, and HitL state."""
     policy_id = policy_id or 1
 
-    # 1. Fetch contract
+    # 1. Fetch contract (fail closed)
     contract = await get_contract(contract_id)
-    contract_name = contract.name if contract else f"Contract_{contract_id[:8]}.pdf"
-    
-    # 2. Fetch policy
+    if not contract:
+        raise ContractNotFoundError(f"Contract {contract_id} not found")
+
+    # 2. Fetch policy (fail closed)
     policy = await get_policy(policy_id)
     if not policy:
-        pol_data = DEFAULT_POLICIES[(policy_id - 1) % len(DEFAULT_POLICIES)]
-        policy_name = pol_data["name"]
-        rules = pol_data["rules"]
-    else:
-        policy_name = policy.name
-        rules = policy.rules
+        raise PolicyNotFoundError(f"Policy {policy_id} not found")
 
-    # 3. Fetch contract clauses
+    policy_name = policy.name
+    rules = policy.rules or []
+
+    # 3. Fetch contract clauses (fail closed on un-ingested contracts)
     clauses = await get_contract_clauses_list(contract_id)
+    if not clauses:
+        raise AuditIncompleteError(f"Contract {contract_id} has no ingested clauses")
 
-    # 4. Execute CRAG Audit Pipeline
-    candidate_chunks = {}
-    for r in rules:
-        r_name = r.get("name", "Rule")
-        candidate_chunks[r_name] = clauses if clauses else []
+    # 4. Read persisted HitL/thread results instead of re-running CRAG live
+    persisted = await get_persisted_audit_result(contract_id, policy_id)
+    if not persisted:
+        raise AuditIncompleteError(
+            f"Contract {contract_id} has no persisted audit results for policy {policy_id}"
+        )
 
-    findings = await execute_crag_audit_pipeline(rules, candidate_chunks)
+    raw_findings = persisted.get("crag_findings")
+    if raw_findings is None:
+        raw_findings = persisted.get("findings")
+    if raw_findings is None:
+        raise AuditIncompleteError(
+            f"Contract {contract_id} persisted audit result is missing findings"
+        )
 
-    # 5. Compute metrics
-    satisfied_count = sum(1 for f in findings if f.status == "SATISFIED" or f.status == "WAIVED_BY_COUNSEL")
-    deviation_count = sum(1 for f in findings if f.status == "DEVIATION")
-    missing_count = sum(1 for f in findings if f.status == "MISSING_COVENANT")
+    findings_json = [_normalize_finding(f) for f in raw_findings]
+    if len(rules) > 0 and len(findings_json) == 0:
+        raise AuditIncompleteError(
+            f"Contract {contract_id} has no evaluated findings for policy {policy_id}"
+        )
+
+    # 5. Compute metrics (including MISSING_COVENANT, UNVERIFIED_COVENANT, AUDIT_ERROR in risk)
+    satisfied_count = sum(1 for f in findings_json if f["status"] in _SATISFIED_STATUSES)
+    deviation_count = sum(1 for f in findings_json if f["status"] == "DEVIATION")
+    missing_count = sum(1 for f in findings_json if f["status"] == "MISSING_COVENANT")
+    risky_count = sum(
+        1 for f in findings_json
+        if f["status"] in _RISKY_STATUSES or f["status"] not in _SATISFIED_STATUSES
+    )
     total_rules = len(rules)
 
     if total_rules > 0:
-        risk_score = round(deviation_count / total_rules, 2)
+        risk_score = round(min(1.0, risky_count / total_rules), 2)
     else:
-        risk_score = 0.0
+        risk_score = 1.0
 
-    compliance_status = "APPROVED" if risk_score == 0.0 else "REQUIRES_LEGAL_REVIEW"
+    persisted_status = str(persisted.get("status") or "").upper()
+    human_action = str(persisted.get("human_action") or "").lower()
 
-    # Track Prometheus telemetry
-    try:
-        contract_evaluations_total.labels(status=compliance_status).inc()
-        audit_exports_total.labels(format="json").inc()
-    except Exception:
-        pass
-
-    findings_json = []
-    for f in findings:
-        citations_list = []
-        for c in f.citations:
-            citations_list.append({
-                "chunk_id": c.chunk_id,
-                "chunk_index": c.chunk_index,
-                "exact_quote": c.exact_quote,
-                "section_reference": c.section_reference,
-                "relevance_score": getattr(c, "relevance_score", 0.95)
-            })
-
-        findings_json.append({
-            "rule_name": f.rule_name,
-            "status": f.status,
-            "confidence_score": f.confidence_score,
-            "retrieval_grade": f.retrieval_grade,
-            "rationale": f.rationale,
-            "suggested_redline": f.suggested_redline,
-            "citations": citations_list
-        })
+    if persisted_status == "REJECTED_BY_LEGAL" or human_action == "reject":
+        compliance_status = "REJECTED_BY_LEGAL"
+    elif persisted_status == "APPROVED_BY_LEGAL" or human_action == "approve":
+        compliance_status = "APPROVED_BY_LEGAL"
+    elif total_rules > 0 and risk_score == 0.0:
+        compliance_status = "APPROVED"
+    else:
+        compliance_status = "REQUIRES_LEGAL_REVIEW"
 
     return {
         "export_metadata": {
             "platform": "Docusage AI Multi-Agent Compliance Engine",
-            "export_timestamp": datetime.utcnow().isoformat() + "Z",
-            "version": "v1.0.0"
+            "export_timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "version": "v1.0.0",
         },
         "contract": {
             "id": contract_id,
-            "name": contract_name,
-            "file_path": contract.file_path if contract else f"data/contracts/{contract_id}.pdf",
-            "total_clauses": len(clauses)
+            "name": contract.name,
+            "file_path": contract.file_path,
+            "total_clauses": len(clauses),
         },
         "policy": {
             "id": policy_id,
             "name": policy_name,
-            "total_covenants": total_rules
+            "total_covenants": total_rules,
         },
         "compliance_summary": {
             "overall_risk_score": risk_score,
@@ -108,14 +197,23 @@ async def generate_audit_json_data(contract_id: str, policy_id: Optional[int] = 
             "total_covenants_evaluated": total_rules,
             "covenants_satisfied": satisfied_count,
             "deviations_detected": deviation_count,
-            "missing_covenants": missing_count
+            "missing_covenants": missing_count,
         },
-        "findings": findings_json
+        "findings": findings_json,
     }
 
 
+async def generate_audit_json_data(contract_id: str, policy_id: Optional[int] = 1) -> Dict[str, Any]:
+    data = await _build_audit_report_data(contract_id, policy_id)
+    try:
+        audit_exports_total.labels(format="json").inc()
+    except Exception:
+        pass
+    return data
+
+
 async def generate_audit_pdf_bytes(contract_id: str, policy_id: Optional[int] = 1) -> bytes:
-    data = await generate_audit_json_data(contract_id, policy_id)
+    data = await _build_audit_report_data(contract_id, policy_id)
     try:
         audit_exports_total.labels(format="pdf").inc()
     except Exception:

@@ -8,7 +8,7 @@ from src.backend.app.utils.logging import logger
 
 def is_tracking_enabled() -> bool:
     """Check whether MLflow tracking is globally enabled in settings."""
-    return bool(getattr(settings, "mlflow_enabled", True))
+    return bool(getattr(settings, "mlflow_enabled", False))
 
 
 def setup_mlflow() -> bool:
@@ -22,7 +22,7 @@ def setup_mlflow() -> bool:
     os.environ.setdefault("MLFLOW_ALLOW_FILE_STORE", "true")
     # Quick timeouts so unreachable remote tracking servers fail fast without blocking requests
     os.environ.setdefault("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "1")
-    os.environ.setdefault("MLFLOW_HTTP_REQUEST_TIMEOUT", "2")
+    os.environ.setdefault("MLFLOW_HTTP_REQUEST_TIMEOUT", "1")
 
     try:
         tracking_uri = getattr(settings, "mlflow_tracking_uri", None)
@@ -102,7 +102,9 @@ def safe_mlflow_run(
 
     run = None
     try:
-        setup_mlflow()
+        if not setup_mlflow():
+            yield None
+            return
         run = mlflow.start_run(run_name=run_name, nested=nested)
         if tags and run:
             mlflow.set_tags(tags)

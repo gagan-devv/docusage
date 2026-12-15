@@ -1,5 +1,8 @@
-from prometheus_client import Counter, Histogram, REGISTRY, generate_latest, CONTENT_TYPE_LATEST
-from typing import Sequence, Optional, Dict, Any
+from prometheus_client import Counter, Histogram, REGISTRY, generate_latest
+from typing import Sequence, Dict, Any, Tuple
+
+
+_COLLECTORS_CACHE: Dict[Tuple[int, str], Any] = {}
 
 
 class SafeCounter(Counter):
@@ -7,11 +10,25 @@ class SafeCounter(Counter):
     if initialized with labels, while still supporting standard .labels() calls.
     """
 
+    def __init__(
+        self,
+        name: str,
+        documentation: str,
+        labelnames: Sequence[str] = (),
+        **kwargs: Any,
+    ) -> None:
+        self.configured_labelnames = tuple(labelnames)
+        super().__init__(name, documentation, labelnames, **kwargs)
+
     def inc(self, amount: float = 1.0) -> None:
-        if self._is_parent() and self._labelnames:
-            defaults = {k: "default" for k in self._labelnames}
-            return self.labels(**defaults).inc(amount)
-        return super().inc(amount)
+        try:
+            super().inc(amount)
+        except ValueError:
+            if self.configured_labelnames:
+                defaults = {k: "default" for k in self.configured_labelnames}
+                self.labels(**defaults).inc(amount)
+            else:
+                raise
 
 
 def get_or_create_counter(
@@ -21,15 +38,14 @@ def get_or_create_counter(
     registry=REGISTRY
 ) -> Counter:
     """Retrieve an existing Counter or register a new SafeCounter idempotently."""
-    if name in registry._names_to_collectors:
-        return registry._names_to_collectors[name]
-    total_name = f"{name}_total"
-    if total_name in registry._names_to_collectors:
-        return registry._names_to_collectors[total_name]
-    try:
-        return SafeCounter(name, documentation, labelnames, registry=registry)
-    except ValueError:
-        return registry._names_to_collectors.get(name, registry._names_to_collectors.get(total_name))
+    base_name = name[:-6] if name.endswith("_total") else name
+    cache_key = (id(registry), f"counter:{base_name}")
+    if cache_key in _COLLECTORS_CACHE:
+        return _COLLECTORS_CACHE[cache_key]
+
+    counter = SafeCounter(name, documentation, labelnames, registry=registry)
+    _COLLECTORS_CACHE[cache_key] = counter
+    return counter
 
 
 def get_or_create_histogram(
@@ -40,12 +56,13 @@ def get_or_create_histogram(
     registry=REGISTRY
 ) -> Histogram:
     """Retrieve an existing Histogram or register a new one idempotently."""
-    if name in registry._names_to_collectors:
-        return registry._names_to_collectors[name]
-    try:
-        return Histogram(name, documentation, labelnames, buckets=buckets, registry=registry)
-    except ValueError:
-        return registry._names_to_collectors[name]
+    cache_key = (id(registry), f"histogram:{name}")
+    if cache_key in _COLLECTORS_CACHE:
+        return _COLLECTORS_CACHE[cache_key]
+
+    histogram = Histogram(name, documentation, labelnames, buckets=buckets, registry=registry)
+    _COLLECTORS_CACHE[cache_key] = histogram
+    return histogram
 
 
 # Metric Definitions
