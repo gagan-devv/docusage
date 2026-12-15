@@ -9,6 +9,16 @@ and this project adheres to Semantic Versioning.
 
 ---
 
+## [Unreleased] - 2026-12-15 11:08:00 UTC+05:30
+
+### Changed
+- **Architecture Documentation Sync (`ARCHITECTURE.md`)**:
+  - Updated monorepo topology (`pytest.ini`, `agents/checkpointer.py`, `120` backend Pytest tests, `32` Vitest tests across `10` suites).
+  - Documented persistent PostgreSQL checkpointing (`PostgresCheckpointSaver` / `AsyncPostgresSaver`, `contract_analysis_threads`, `FOR UPDATE` locking, `"human_review" in snapshot.next` guard, `CheckpointStoreError` HTTP `503`), updated `ContractAnalysisState`, strict per-chunk `sanitize_citations`, Jev `>= 0.60` escalation, and fail-closed CRAG/refinement semantics.
+  - Updated relational schema ER diagram & table specs (`contract_analysis_threads`, `contracts.ingestion_status`/`task_id`, `TIMESTAMPTZ` expiry columns, tenant-scoped `policies` & `user_settings`, `idx_clauses_embedding` HNSW index), Defense-in-Depth table (HKDF, SSRF, `is_active`, `Navbar` fail-closed auth), and Section 9.2 (`/health/ready` & fail-closed export).
+
+---
+
 ## [Unreleased] - 2026-12-15 05:38:00 UTC+05:30
 
 ### Changed

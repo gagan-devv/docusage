@@ -10,25 +10,27 @@ Docusage is architected as an isolated monorepo that separates high-throughput P
 
 ```
 docusage/
+├── pytest.ini                     # Unified root Pytest configuration
 ├── backend/                       # Python 3.12 FastAPI & LangGraph AI Service
-│   ├── Dockerfile                 # Python 3.12 slim container specification
+│   ├── Dockerfile                 # Python 3.12 slim non-root container specification
 │   ├── pytest.ini                 # Backend Pytest configuration
 │   ├── requirements.txt           # Production Python dependencies
 │   ├── src/backend/
 │   │   ├── agents/
 │   │   │   ├── analyzer.py        # LangGraph StateGraph, HITL engine, nodes
-│   │   │   └── retriever.py       # Clause vector retrieval interface
+│   │   │   ├── checkpointer.py    # Persistent PostgreSQL checkpointer & fail-closed guards
+│   │   │   └── retriever.py       # Deprecated legacy retrieval module
 │   │   ├── app/
-│   │   │   ├── main.py            # FastAPI entry point, lifespan, CORS, metrics
-│   │   │   ├── config.py          # Pydantic BaseSettings environment config
+│   │   │   ├── main.py            # FastAPI entry point, lifespan DI, /health/ready, CORS, metrics
+│   │   │   ├── config.py          # Pydantic BaseSettings environment & secrets config
 │   │   │   ├── routes/            # auth, admin, contracts, policies, settings, metrics
-│   │   │   ├── services/          # auth, rbac, crag, contracts, policies, export, provider_manager
+│   │   │   ├── services/          # auth, rbac, crag, rag, llm, contracts, policies, export, provider_manager
 │   │   │   ├── models/            # Pydantic request/response schemas
-│   │   │   └── utils/             # jwt, security (AES-256), db, logging, metrics, tracking
+│   │   │   └── utils/             # jwt, security (HKDF + Fernet), db (ThreadedConnectionPool), logging, metrics, tracking
 │   │   └── worker/
-│   │       ├── celery_app.py      # Celery broker & result backend initialization
-│   │       └── tasks.py           # Ingestion tasks (chunking, embeddings, path checks)
-│   └── tests/                     # 67 Pytest test suites (unit, property, CRAG, SSRF, RBAC)
+│   │       ├── celery_app.py      # Celery broker, acks_late & task time limits
+│   │       └── tasks.py           # Idempotent ingestion tasks (chunking, embeddings, realpath checks)
+│   └── tests/                     # 120 offline deterministic Pytest tests (unit, property, CRAG, SSRF, RBAC, checkpointer)
 │
 ├── frontend/                      # Next.js 16 (App Router) TypeScript Client
 │   ├── Dockerfile                 # Multi-stage production container build
@@ -37,9 +39,9 @@ docusage/
 │   ├── src/
 │   │   ├── app/                   # App Router pages (/login, /contracts, /policies, /admin/roles, /evals)
 │   │   ├── components/            # Reviewer, DecisionDock, AccessGrantModal, SettingsModal
-│   │   ├── lib/                   # Typed API client (api.ts) & utility helpers
+│   │   ├── lib/                   # Typed API client (api.ts with 401 single-flight refresh)
 │   │   └── types/                 # TypeScript interfaces
-│   └── tests/                     # 18 Vitest unit tests & workflows
+│   └── tests/                     # 32 Vitest unit/flow tests across 10 suites + FakeHttpRouter
 │
 ├── scripts/
 │   ├── setup_db.sql               # PostgreSQL pgvector schema, roles, members, grants, seed
@@ -293,7 +295,7 @@ If `DOCUSAGE_ENV == "production"`, the service will refuse to boot if production
 
 ## 5. Multi-Agent Corrective RAG (CRAG) & LangGraph State Machine 🤖
 
-Compliance auditing is executed by a check-pointed multi-agent state machine built with **LangGraph 1.2+** and a **Corrective RAG (CRAG)** grading pipeline.
+Compliance auditing is executed by a persistently checkpointed multi-agent state machine built with **LangGraph 1.2+** (`PostgresCheckpointSaver` / `AsyncPostgresSaver` with `JsonPlusSerializer(pickle_fallback=False)`) and a **fail-closed Corrective RAG (CRAG)** grading pipeline. The `ContractAnalysisEngine` is initialized in FastAPI `lifespan` (`app.state.analysis_engine`) and injected via `Depends(get_analysis_engine)`—never defaulting to in-memory `MemorySaver()` in production, failing closed with `CheckpointStoreError` (HTTP `503 Service Unavailable`) if PostgreSQL is unreachable. HITL decisions acquire `SELECT ... FROM contract_analysis_threads WHERE thread_id = %s FOR UPDATE` and enforce `check_contract_access` plus `"human_review" in snapshot.next` (HTTP `409 Conflict` if already finalized).
 
 ### 5.1 State Machine Graph Architecture
 
@@ -345,11 +347,15 @@ sequenceDiagram
         Engine->>Auditor: audit_covenant_crag(rule, filtered_chunks)
         Auditor-->>Engine: Raw findings { status, confidence, raw_citations, rationale, suggested_redline }
         Engine->>Sanitizer: sanitize_citations(raw_citations, filtered_chunks)
-        Sanitizer-->>Engine: Verified citations (Grounding Invariant Enforced)
+        Sanitizer-->>Engine: Verified citations (Full whitespace-sanitized per-chunk match; >=1 required for SATISFIED)
     end
     
-    Engine->>Engine: Calculate overall document risk score
+    Engine->>Engine: Calculate overall document risk score (fail-closed FAILED/AUDIT_ERROR on errors)
 ```
+
+- **Strict Citation Grounding (`sanitize_citations`)**: Normalizes whitespace (`\xa0`, `\u200b`, whitespace runs via `normalize_citation_whitespace`), rejects trivial/malformed quotes, matches the **full** normalized quote within individual chunks (no 4-word prefix fallback and no cross-chunk concatenation), binds canonical `chunk_index`, and deduplicates on `(chunk_index, norm_quote.lower())`. If `status == "SATISFIED"` has `0` verified citations, `audit_covenant_crag` downgrades it to `UNVERIFIED_COVENANT`.
+- **Confidence-Gated Jev Escalation (`_grade_with_jev`)**: Fast System 1 grading escalates to `grade_retrieval_quality` whenever choice is invalid, confidence `< 0.60`, or the endpoint errors.
+- **Fail-Closed Refinement (`refine_findings_with_feedback`)**: Preserves omitted rules and raises `RefinementError` on LLM/validation failures (no heuristic `"waive"` substring auto-waiver).
 
 ### 5.3 Prompt Injection Defense & Feedback Delimitation
 
@@ -380,6 +386,9 @@ class ContractAnalysisState(TypedDict):
     contract_id: Any                                  # Database UUID of target contract
     policy_id: int                                    # Target compliance policy ID
     thread_id: str                                    # Isolated session checkpoint ID
+    org_id: Optional[str]                             # Tenant organization UUID
+    initiated_by_user_id: Optional[str]               # Initiating user UUID
+    audit_mode: Optional[str]                         # Audit execution mode
     rules: List[Dict[str, Any]]                       # Policy rules being evaluated
     retrieved_clauses: Dict[str, List[str]]           # Clause text keyed by rule name
     candidate_chunks: Dict[str, List[Dict[str, Any]]] # Multi-vector chunk objects with metadata
@@ -387,11 +396,15 @@ class ContractAnalysisState(TypedDict):
     citations: List[Dict[str, Any]]                   # Verbatim extracted quotes matching document
     deviations: List[Dict[str, Any]]                  # Identified missing or non-compliant covenants
     risk_score: float                                 # Aggregate document risk score (0.0 to 1.0)
-    status: str                                       # State tag ('retrieved', 'audited', etc.)
+    compliance_score: float                           # Aggregate compliance score (0.0 to 1.0)
+    status: str                                       # State tag ('retrieved', 'audited', 'FAILED', 'WAIVED_BY_COUNSEL', etc.)
     human_action: Optional[str]                       # 'approve' | 'reject' | 'revise' | None
     human_feedback: Optional[str]                     # Qualitative review feedback from counsel
+    counsel_notes: Optional[str]                      # Synthesized counsel notes from refinement
     iteration_count: int                              # Current iteration count in refinement loop
     max_iterations: int                               # Bounded loop limit (default: 3)
+    error: Optional[str]                              # Terminal error message on fail-closed abort
+    errors: List[str]                                 # Accumulated execution error log
 ```
 
 ---
@@ -450,6 +463,7 @@ erDiagram
     contracts ||--o{ parent_documents : "contains"
     contracts ||--o{ clauses : "contains"
     contracts ||--o{ contract_access_grants : "governs"
+    contracts ||--o{ contract_analysis_threads : "checkpointed in"
     contracts ||--o{ evals : "evaluated in"
     
     parent_documents ||--o{ clauses : "parent of"
@@ -463,15 +477,16 @@ erDiagram
 | `organizations` | `id UUID` | `owner_id -> users(id)` | `name`, `slug UNIQUE`, `created_at` | Multi-tenant organization boundaries |
 | `organization_roles` | `id SERIAL` | `org_id -> organizations(id)` | `role_name`, `priority INT CHECK (1-100)`, `is_admin`, `UNIQUE(org_id, role_name)` | Dynamic seniority rankings per tenant |
 | `organization_members` | `id SERIAL` | `org_id`, `user_id`, `role_id` | `custom_priority_override INT CHECK (1-100)`, `UNIQUE(org_id, user_id)` | Employee membership & seniority overrides |
-| `contracts` | `id UUID` | `org_id`, `created_by_user_id` | `name`, `file_path`, `metadata JSONB`, `access_scope` | Contract records and tenant binding |
-| `contract_access_grants` | `id SERIAL` | `contract_id`, `user_id`, `granted_by_user_id` | `permission_level ('view','edit','admin')`, `expires_at`, `UNIQUE(contract_id, user_id)` | Explicit senior-to-junior access delegation |
-| `refresh_tokens` | `id UUID` | `user_id -> users(id)` | `token_hash UNIQUE`, `family_id UUID`, `expires_at`, `is_revoked` | 7-day session tokens with replay rotation |
-| `auth_otp_codes` | `id SERIAL` | None | `email`, `otp_hash`, `purpose`, `expires_at`, `attempts` | 10-minute passwordless verification codes |
+| `contracts` | `id UUID` | `org_id`, `created_by_user_id` | `name`, `file_path`, `metadata JSONB`, `access_scope`, `ingestion_status`, `task_id` | Contract records, tenant binding & ingestion status |
+| `contract_access_grants` | `id SERIAL` | `contract_id`, `user_id`, `granted_by_user_id` | `permission_level ('view','edit','admin')`, `expires_at TIMESTAMPTZ`, `UNIQUE(contract_id, user_id)` | Explicit senior-to-junior access delegation |
+| `contract_analysis_threads` | `thread_id VARCHAR(128)` | `contract_id`, `org_id`, `policy_id`, `created_by_user_id` | `status`, `last_result JSONB`, `created_at TIMESTAMPTZ`, `updated_at TIMESTAMPTZ` | Persistent LangGraph HITL thread binding & export cache |
+| `refresh_tokens` | `id UUID` | `user_id -> users(id)` | `token_hash UNIQUE`, `family_id UUID`, `expires_at TIMESTAMPTZ`, `is_revoked` | 7-day session tokens with replay rotation |
+| `auth_otp_codes` | `id SERIAL` | None | `email`, `otp_hash`, `purpose`, `expires_at TIMESTAMPTZ`, `attempts` | 10-minute passwordless verification codes |
 | `parent_documents` | `id UUID` | `contract_id -> contracts(id)` | `section_header`, `clause_type`, `text`, `embedding vector(768)` | Broad parent contract sections |
-| `clauses` | `id SERIAL` | `contract_id`, `parent_document_id` | `text`, `clause_type`, `entities JSONB`, `embedding vector(768)` | Granular child clauses for vector retrieval |
-| `policies` | `id SERIAL` | None | `name`, `rules JSONB` | Compliance policies and covenant rules |
+| `clauses` | `id SERIAL` | `contract_id`, `parent_document_id` | `text`, `clause_type`, `entities JSONB`, `embedding vector(768)` (`idx_clauses_embedding` HNSW) | Granular child clauses for vector retrieval |
+| `policies` | `id SERIAL` | `org_id -> organizations(id)` | `name`, `rules JSONB`, `UNIQUE(org_id, name)` | Tenant-scoped compliance policies and covenant rules |
 | `evals` | `id SERIAL` | `contract_id -> contracts(id)` | `metric_name`, `value FLOAT`, `timestamp` | Historical compliance & risk audit metrics |
-| `user_settings` | `id SERIAL` | None | `provider UNIQUE`, `selected_llm`, `selected_embedding`, `api_key_encrypted`, `ollama_base_url`, `is_active` | AI model provider configuration & vault |
+| `user_settings` | `id SERIAL` | `org_id -> organizations(id)` | `provider UNIQUE`, `selected_llm`, `selected_embedding`, `api_key_encrypted`, `ollama_base_url`, `is_active` | Tenant-scoped AI model provider configuration & vault |
 
 ---
 
@@ -479,14 +494,15 @@ erDiagram
 
 | Vulnerability Vector | Severity | Mitigation Architecture & Implementation | Code-Level Enforcement |
 | :--- | :--- | :--- | :--- |
-| **Unauthenticated Access & Default Fallback** | Critical | Removed unauthenticated admin fallback; strict Bearer JWT decode. | [`routes/auth.py`](file:///home/gagan-ahlawat/Projects/docusage/backend/src/backend/app/routes/auth.py#L21) (`get_current_user` raises 401). |
-| **Cross-Tenant Document Leakage** | Critical | Scoped `list_contracts` and `check_contract_access` by `contract.org_id == user.org_id`. | [`services/contracts.py`](file:///home/gagan-ahlawat/Projects/docusage/backend/src/backend/app/services/contracts.py#L75), [`services/rbac.py`](file:///home/gagan-ahlawat/Projects/docusage/backend/src/backend/app/services/rbac.py#L68). |
-| **Server-Side Request Forgery (SSRF)** | High | Validated Ollama base URLs against cloud metadata (`169.254.169.254`, `metadata.google.internal`), link-local IPs, and invalid schemes. | [`services/provider_manager.py`](file:///home/gagan-ahlawat/Projects/docusage/backend/src/backend/app/services/provider_manager.py#L49) (`is_safe_ollama_url`), [`routes/settings.py`](file:///home/gagan-ahlawat/Projects/docusage/backend/src/backend/app/routes/settings.py#L28). |
-| **ReportLab XML Injection / Crash DoS** | High | Applied `html.escape` to all dynamic strings before building ReportLab PDF Flowables. | [`services/export.py`](file:///home/gagan-ahlawat/Projects/docusage/backend/src/backend/app/services/export.py#L194). |
-| **Prompt Injection via Counsel Feedback** | High | Isolated feedback inside `<counsel_feedback>` XML tags; system prompt security directives. | [`services/crag.py`](file:///home/gagan-ahlawat/Projects/docusage/backend/src/backend/app/services/crag.py#L360), [`services/crag.py`](file:///home/gagan-ahlawat/Projects/docusage/backend/src/backend/app/services/crag.py#L435). |
-| **Arbitrary File Read / Path Traversal** | High | Enforced that ingested document paths resolve strictly inside `data/contracts/`. | [`worker/tasks.py`](file:///home/gagan-ahlawat/Projects/docusage/backend/src/backend/worker/tasks.py#L17). |
-| **Unbounded File Uploads & File Types** | Medium | Whitelisted extensions (`.pdf`, `.docx`, `.txt`) and enforced 25MB maximum upload size. | [`routes/contracts.py`](file:///home/gagan-ahlawat/Projects/docusage/backend/src/backend/app/routes/contracts.py#L22). |
-| **Prometheus Cardinality Explosion DoS** | Medium | Normalized metric endpoint labels to route templates (`request.scope.get("route").path`) or `"unmatched"`. | [`main.py`](file:///home/gagan-ahlawat/Projects/docusage/backend/src/backend/app/main.py#L26). |
+| **Unauthenticated Access & Default Fallback** | Critical | Removed unauthenticated admin fallback (backend & `Navbar.tsx`); strict Bearer JWT decode + `users.is_active` check + single-flight 401 refresh. | `routes/auth.py` (`get_current_user` raises 401/403), `frontend/src/components/layout/Navbar.tsx`, `frontend/src/lib/api.ts`. |
+| **Cross-Tenant Document Leakage** | Critical | Fail-closed `org_id` checks on `list_contracts`, `check_contract_access`, `policies`, `LegalMultiVectorRetriever` (`contract_id` required), and LangGraph `/graph/*` + `/tasks/*` routes. | `services/contracts.py`, `services/rbac.py`, `services/policies.py`, `services/multi_vector_retriever.py`, `routes/contracts.py`. |
+| **Server-Side Request Forgery (SSRF)** | High | DNS resolution, IPv4-mapped IPv6 unwrapping, RFC 1918/loopback/link-local/metadata blocking, credential rejection, and disabled redirects on both `GET /settings/ollama/models` and `POST /settings/`. | `services/provider_manager.py` (`is_safe_ollama_url`), `routes/settings.py`. |
+| **HKDF Secret Derivation & Fail-Closed Vault** | High | Full-entropy HKDF-SHA256 Fernet key derivation and `CredentialDecryptionError` on tampered/invalid ciphertext; centralized `Settings` fail-closed outside `development`/`test`. | `utils/security.py`, `utils/jwt.py`, `app/config.py`. |
+| **ReportLab XML Injection / Crash DoS** | High | Applied `html.escape` to all dynamic strings before building ReportLab PDF Flowables; fail-closed export on missing/un-ingested/un-audited contracts. | `services/export.py`. |
+| **Prompt Injection via Counsel Feedback** | High | Isolated feedback inside `<counsel_feedback>` XML tags and `<contract_sample>` tags; system prompt security directives. | `services/crag.py`. |
+| **Arbitrary File Read / Path Traversal** | High | Enforced `os.path.realpath` containment inside `data/contracts/` with idempotent retry cleanup. | `worker/tasks.py`. |
+| **Unbounded File Uploads & File Types** | Medium | Whitelisted extensions (`.pdf`, `.docx`, `.txt`), streamed 25MB max upload check, and `<= 255`-char filename sanitization. | `routes/contracts.py`. |
+| **Prometheus Cardinality Explosion & Metrics Auth** | Medium | Normalized metric endpoint labels to route templates (`request.scope.get("route").path`) and protected `GET /metrics` with authentication. | `main.py`, `routes/metrics.py`. |
 | **Permissive Wildcard CORS** | Medium | Disallowed `*` origins with `allow_credentials=True`; bound to explicit origins via `CORS_ORIGINS`. | [`main.py`](file:///home/gagan-ahlawat/Projects/docusage/backend/src/backend/app/main.py#L41). |
 | **Weak Production Default Secrets** | High | Raised `RuntimeError` on startup in production if `JWT_SECRET` or `SECRET_KEY` is not explicitly set. | [`utils/jwt.py`](file:///home/gagan-ahlawat/Projects/docusage/backend/src/backend/app/utils/jwt.py#L7), [`utils/security.py`](file:///home/gagan-ahlawat/Projects/docusage/backend/src/backend/app/utils/security.py#L13). |
 | **OTP Code Exposure in Logs** | Low | Redacted verification OTP codes in application logs (`[REDACTED]`). | [`services/auth.py`](file:///home/gagan-ahlawat/Projects/docusage/backend/src/backend/app/services/auth.py#L122). |
@@ -503,11 +519,12 @@ The FastAPI application exposes standard Prometheus exposition format telemetry:
 - `audit_exports_total{format}`: Count of compliance certificates generated (`pdf`, `json`).
 - `rag_search_duration_seconds`: Histogram tracking hybrid retrieval latencies.
 
-### 9.2 Audit Certificate Export
+### 9.2 Audit Certificate Export & Readiness Probes
 
-Docusage autonomously generates legal compliance certificates summarizing target agreement metadata, governed policy covenants, overall risk scores, and granular findings with exact quotes and section references:
+Docusage generates legal compliance certificates summarizing target agreement metadata, governed policy covenants, overall risk scores, and granular findings with exact quotes and section references—failing closed with HTTP `404` on missing contracts/policies and HTTP `422` (`AuditIncompleteError`) on un-ingested (`0` clauses) or un-audited contracts, while reading persisted HITL state from `contract_analysis_threads.last_result` without re-running CRAG or double-counting PDF/JSON metrics:
 - **Structured JSON (`GET /contracts/{id}/export?format=json`)**: Machine-readable JSON compliance envelope.
 - **ReportLab PDF (`GET /contracts/{id}/export?format=pdf`)**: Formatted document template with summary tables, deviation warning palettes, verbatim quotes, suggested redlines, and formal legal counsel arbitration sign-off blocks.
+- **Readiness Probe (`GET /health/ready`)**: Verifies live PostgreSQL (`SELECT 1`) and Redis (`PING`) connectivity, returning HTTP `503` when either dependency is unavailable.
 
 ---
 
