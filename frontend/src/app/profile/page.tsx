@@ -59,78 +59,26 @@ export default function ProfilePage() {
     setIsLoading(true);
     try {
       const [p, s] = await Promise.all([
-        api.getProfile().catch(() => null),
-        api.getSessions().catch(() => []),
+        api.getProfile(),
+        api.getSessions(),
       ]);
 
-      if (p) {
-        setProfile(p);
-        setName(p.name || "");
-        setTitle(p.title || "");
-        setDepartment(p.department || "");
-        setPhone(p.phone || "");
-        setBio(p.bio || "");
-        setTimezone(p.timezone || "America/New_York (EST)");
-        setJurisdictions(p.jurisdictions || ["Delaware (Bar #48921)", "New York (Bar #512093)"]);
-        if (p.preferences) {
-          setPreferences(p.preferences);
-        }
-      } else {
-        // Fallback demo profile if offline
-        const fallback: UserProfile = {
-          id: "00000000-0000-0000-0000-000000000001",
-          email: "admin@docusage.ai",
-          name: "Eleanor Vance, Esq.",
-          title: "Senior Regulatory & Privacy Counsel",
-          department: "Strategic M&A & AI Governance",
-          phone: "+1 (212) 555-0198",
-          bio: "Specializing in cross-border tech transactions, M&A regulatory diligence, and enterprise data governance frameworks across high-compliance jurisdictions.",
-          jurisdictions: ["Delaware (Bar #48921)", "New York (Bar #512093)", "California (Bar #293812)"],
-          timezone: "America/New_York (EST)",
-          org_id: "11111111-1111-1111-1111-111111111111",
-          org_name: "Skadden & Acme Legal Enclave",
-          role_name: "Partner",
-          priority: 90,
-          is_admin: true,
-          preferences: {
-            risk_tolerance: "conservative",
-            alert_high_risk: true,
-            alert_delegation: true,
-            weekly_digest: true,
-          },
-          active_sessions_count: 2,
-        };
-        setProfile(fallback);
-        setName(fallback.name);
-        setTitle(fallback.title || "");
-        setDepartment(fallback.department || "");
-        setPhone(fallback.phone || "");
-        setBio(fallback.bio || "");
-        setJurisdictions(fallback.jurisdictions || []);
+      setProfile(p);
+      setName(p.name || "");
+      setTitle(p.title || "");
+      setDepartment(p.department || "");
+      setPhone(p.phone || "");
+      setBio(p.bio || "");
+      setTimezone(p.timezone || "America/New_York (EST)");
+      setJurisdictions(p.jurisdictions || []);
+      if (p.preferences) {
+        setPreferences(p.preferences);
       }
-
-      if (s && s.length > 0) {
-        setSessions(s);
-      } else {
-        setSessions([
-          {
-            id: "sess-1",
-            device_info: 'MacBook Pro 16" (Sonoma) • Chrome 124.0',
-            ip_address: "198.51.100.24 (New York, US)",
-            last_active: "Active Now",
-            is_current: true,
-          },
-          {
-            id: "sess-2",
-            device_info: 'iPad Pro 12.9" • Safari Mobile',
-            ip_address: "198.51.100.88 (New York, US)",
-            last_active: "2 hours ago",
-            is_current: false,
-          },
-        ]);
-      }
-    } catch {
-      // Graceful load
+      setSessions(s || []);
+    } catch (err: any) {
+      setProfile(null);
+      setSessions([]);
+      setStatusMsg({ text: err?.message || "Failed to load profile and sessions.", type: "error" });
     } finally {
       setIsLoading(false);
     }
@@ -182,9 +130,8 @@ export default function ProfilePage() {
       await api.revokeSession(sessionId);
       setSessions(sessions.filter((s) => s.id !== sessionId));
       setStatusMsg({ text: "Device session revoked successfully.", type: "success" });
-    } catch {
-      setStatusMsg({ text: "Session revocation completed locally.", type: "success" });
-      setSessions(sessions.filter((s) => s.id !== sessionId));
+    } catch (err: any) {
+      setStatusMsg({ text: err?.message || "Failed to revoke device session.", type: "error" });
     }
   };
 
@@ -193,9 +140,8 @@ export default function ProfilePage() {
       await api.revokeAllSessions();
       setSessions(sessions.filter((s) => s.is_current));
       setStatusMsg({ text: "All other sessions have been terminated.", type: "success" });
-    } catch {
-      setStatusMsg({ text: "All other sessions terminated locally.", type: "success" });
-      setSessions(sessions.filter((s) => s.is_current));
+    } catch (err: any) {
+      setStatusMsg({ text: err?.message || "Failed to revoke other sessions.", type: "error" });
     }
   };
 

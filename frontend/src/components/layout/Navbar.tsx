@@ -51,15 +51,7 @@ export const Navbar: React.FC<NavbarProps> = ({ onOpenUpload }) => {
           setUser(res.user);
         })
         .catch(() => {
-          setUser({
-            id: "00000000-0000-0000-0000-000000000001",
-            email: "admin@docusage.ai",
-            name: "Eleanor Vance",
-            org_id: "11111111-1111-1111-1111-111111111111",
-            role: "Partner",
-            priority: 90,
-            is_admin: true,
-          });
+          setUser(null);
         });
     }
   }, []);

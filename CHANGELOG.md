@@ -9,6 +9,21 @@ and this project adheres to Semantic Versioning.
 
 ---
 
+## [Unreleased] - 2026-12-15 05:25:00 UTC+05:30
+
+### Security
+- **Phase 5A — Frontend API Client, 401 Refresh & Auth/Navbar/Profile/Settings**:
+  - Removed the hardcoded Admin Partner `"Eleanor Vance"` fallback in `frontend/src/components/layout/Navbar.tsx` when `api.getMe()` fails; unauthenticated/401 responses now clear `user` to `null`.
+  - Added single-flight 401 token refresh (`POST /auth/refresh`) and automatic auth storage cleanup on refresh failure in `frontend/src/lib/api.ts`, and preserved backend JSON `detail` errors on `uploadContract` and `downloadExportPdf`.
+  - Removed hardcoded `"123456"` demo OTP fallback in `frontend/src/components/auth/AuthForm.tsx`.
+
+### Fixed
+- Removed fabricated demo profile/session fallbacks and fake local-success session revocation mutations in `frontend/src/app/profile/page.tsx`.
+- Removed silent hardcoded provider fallbacks in `frontend/src/app/settings/page.tsx` and `frontend/src/components/settings/SettingsModal.tsx`, and synced LLM/embedding selections on provider change.
+- Updated `frontend/src/types/index.ts` (`WAIVED_BY_COUNSEL`, `AUDIT_ERROR`, `UNVERIFIED_COVENANT`, `chunk_id`, `ingestion_status`, `task_id`) and added `frontend/tests/api_and_auth_fail_closed.test.tsx` (3/3 passing, `tsc --noEmit` exit 0).
+
+---
+
 ## [Unreleased] - 2026-12-15 05:20:00 UTC+05:30
 
 ### Added

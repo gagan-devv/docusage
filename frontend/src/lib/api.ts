@@ -30,7 +30,74 @@ function getAuthHeader(): Record<string, string> {
   return {};
 }
 
-async function fetchJson<T>(path: string, options?: RequestInit): Promise<T> {
+let refreshPromise: Promise<string | null> | null = null;
+
+function clearAuthStorage(): void {
+  if (typeof window !== "undefined") {
+    localStorage.removeItem("docusage_token");
+    localStorage.removeItem("docusage_refresh_token");
+    localStorage.removeItem("docusage_user");
+  }
+}
+
+async function tryRefreshAccessToken(): Promise<string | null> {
+  if (typeof window === "undefined") return null;
+  const refreshToken = localStorage.getItem("docusage_refresh_token");
+  if (!refreshToken) {
+    clearAuthStorage();
+    return null;
+  }
+
+  if (!refreshPromise) {
+    refreshPromise = (async () => {
+      try {
+        const res = await fetch(`${API_BASE}/auth/refresh`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ refresh_token: refreshToken }),
+        });
+        if (!res.ok) {
+          clearAuthStorage();
+          return null;
+        }
+        const data: AuthResponse = await res.json();
+        if (!data.access_token) {
+          clearAuthStorage();
+          return null;
+        }
+        localStorage.setItem("docusage_token", data.access_token);
+        if (data.refresh_token) {
+          localStorage.setItem("docusage_refresh_token", data.refresh_token);
+        }
+        if (data.user) {
+          localStorage.setItem("docusage_user", JSON.stringify(data.user));
+        }
+        return data.access_token;
+      } catch {
+        clearAuthStorage();
+        return null;
+      } finally {
+        refreshPromise = null;
+      }
+    })();
+  }
+  return refreshPromise;
+}
+
+async function parseErrorDetail(response: Response): Promise<string> {
+  let errorDetail = response.statusText || "Request failed";
+  try {
+    const errObj = await response.json();
+    errorDetail = errObj.detail || errorDetail;
+  } catch {}
+  return errorDetail;
+}
+
+async function fetchJson<T>(
+  path: string,
+  options?: RequestInit,
+  _retried = false
+): Promise<T> {
   const url = `${API_BASE}${path}`;
   const response = await fetch(url, {
     ...options,
@@ -41,12 +108,21 @@ async function fetchJson<T>(path: string, options?: RequestInit): Promise<T> {
     },
   });
 
+  if (
+    response.status === 401 &&
+    !_retried &&
+    !path.startsWith("/auth/refresh") &&
+    !path.startsWith("/auth/otp/") &&
+    !path.startsWith("/auth/logout")
+  ) {
+    const newToken = await tryRefreshAccessToken();
+    if (newToken) {
+      return fetchJson<T>(path, options, true);
+    }
+  }
+
   if (!response.ok) {
-    let errorDetail = response.statusText;
-    try {
-      const errObj = await response.json();
-      errorDetail = errObj.detail || errorDetail;
-    } catch {}
+    const errorDetail = await parseErrorDetail(response);
     throw new Error(`API Error [${response.status}]: ${errorDetail}`);
   }
 
@@ -189,7 +265,8 @@ export const api = {
       body: formData,
     });
     if (!response.ok) {
-      throw new Error(`Failed to upload contract: ${response.statusText}`);
+      const detail = await parseErrorDetail(response);
+      throw new Error(`API Error [${response.status}]: ${detail}`);
     }
     return response.json();
   },
@@ -330,12 +407,13 @@ export const api = {
 
   // Audit Export Methods
   async downloadExportPdf(contractId: string, policyId: number = 1): Promise<Blob> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("docusage_token") : null;
-    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
     const res = await fetch(`${API_BASE}/contracts/${contractId}/export?policy_id=${policyId}&format=pdf`, {
-      headers,
+      headers: getAuthHeader(),
     });
-    if (!res.ok) throw new Error("Failed to download audit PDF certificate");
+    if (!res.ok) {
+      const detail = await parseErrorDetail(res);
+      throw new Error(`API Error [${res.status}]: ${detail}`);
+    }
     return res.blob();
   },
 

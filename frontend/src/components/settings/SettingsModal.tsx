@@ -47,45 +47,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
           setOllamaUrl(settingRes.ollama_base_url);
         }
       }
-    } catch (e) {
-      // Fallback baseline providers if API unconfigured
-      setProviders([
-        {
-          id: "openai",
-          name: "OpenAI",
-          requires_api_key: true,
-          llm_models: ["gpt-4o", "gpt-4o-mini", "gpt-4-turbo"],
-          embedding_models: ["text-embedding-3-small", "text-embedding-3-large"],
-        },
-        {
-          id: "anthropic",
-          name: "Anthropic",
-          requires_api_key: true,
-          llm_models: ["claude-3-5-sonnet-20241022", "claude-3-5-haiku-20241022"],
-          embedding_models: ["sentence-transformers/all-mpnet-base-v2"],
-        },
-        {
-          id: "gemini",
-          name: "Google Gemini",
-          requires_api_key: true,
-          llm_models: ["gemini-1.5-pro", "gemini-1.5-flash"],
-          embedding_models: ["models/embedding-001"],
-        },
-        {
-          id: "ollama",
-          name: "Ollama (Local)",
-          requires_api_key: false,
-          llm_models: ["llama3.2", "mistral", "qwen2.5"],
-          embedding_models: ["nomic-embed-text", "mxbai-embed-large"],
-        },
-        {
-          id: "local",
-          name: "SentenceTransformers (Offline Baseline)",
-          requires_api_key: false,
-          llm_models: ["rule-based-auditor"],
-          embedding_models: ["sentence-transformers/all-mpnet-base-v2"],
-        },
-      ]);
+    } catch (e: any) {
+      setProviders([]);
+      setStatusMsg({ text: e?.message || "Failed to load provider settings.", type: "error" });
     } finally {
       setIsLoading(false);
     }

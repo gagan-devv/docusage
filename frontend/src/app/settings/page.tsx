@@ -58,30 +58,9 @@ export default function SettingsPage() {
           setOllamaUrl(settingRes.ollama_base_url);
         }
       }
-    } catch {
-      setProviders([
-        {
-          id: "openai",
-          name: "OpenAI",
-          requires_api_key: true,
-          llm_models: ["gpt-4o", "gpt-4o-mini", "gpt-4-turbo"],
-          embedding_models: ["text-embedding-3-small", "text-embedding-3-large"],
-        },
-        {
-          id: "anthropic",
-          name: "Anthropic",
-          requires_api_key: true,
-          llm_models: ["claude-3-5-sonnet-20241022", "claude-3-5-haiku-20241022"],
-          embedding_models: ["sentence-transformers/all-mpnet-base-v2"],
-        },
-        {
-          id: "ollama",
-          name: "Ollama (Local Server)",
-          requires_api_key: false,
-          llm_models: ["llama3.2", "mistral", "qwen2.5"],
-          embedding_models: ["nomic-embed-text", "mxbai-embed-large"],
-        },
-      ]);
+    } catch (err: any) {
+      setProviders([]);
+      setStatusMsg({ text: err?.message || "Failed to load AI provider settings.", type: "error" });
     } finally {
       setIsLoading(false);
     }
@@ -90,6 +69,18 @@ export default function SettingsPage() {
   useEffect(() => {
     loadData();
   }, []);
+
+  useEffect(() => {
+    const currentProv = providers.find((p) => p.id === selectedProviderId);
+    if (currentProv) {
+      if (!currentProv.llm_models.includes(selectedLlm)) {
+        setSelectedLlm(currentProv.llm_models[0] || "");
+      }
+      if (!currentProv.embedding_models.includes(selectedEmbedding)) {
+        setSelectedEmbedding(currentProv.embedding_models[0] || "");
+      }
+    }
+  }, [selectedProviderId, providers]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();

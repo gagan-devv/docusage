@@ -100,8 +100,10 @@ export const AuthForm: React.FC<AuthFormProps> = ({ initialMode = "login" }) => 
     setErrorMsg(null);
     try {
       const res = await api.requestOtp(demoEmail);
-      const code = res.dev_otp || "123456";
-      await api.verifyOtp(demoEmail, code);
+      if (!res.dev_otp) {
+        throw new Error("Quick demo login requires dev_otp to be enabled on the server.");
+      }
+      await api.verifyOtp(demoEmail, res.dev_otp);
       router.push("/");
       router.refresh();
     } catch (err: any) {

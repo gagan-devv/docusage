@@ -7,6 +7,8 @@ export interface Contract {
   org_id?: string;
   created_by_user_id?: string;
   access_scope?: string;
+  ingestion_status?: string;
+  task_id?: string | null;
 }
 
 export interface PolicyRule {
@@ -46,7 +48,7 @@ export interface ContractClause {
 }
 
 export interface CRAGCitation {
-  chunk_id?: number | null;
+  chunk_id?: string | number | null;
   chunk_index: number;
   exact_quote: string;
   section_reference?: string;
@@ -55,7 +57,14 @@ export interface CRAGCitation {
 
 export interface CRAGFinding {
   rule_name: string;
-  status: "SATISFIED" | "DEVIATION" | "MISSING_COVENANT" | "NOT_APPLICABLE";
+  status:
+    | "SATISFIED"
+    | "DEVIATION"
+    | "MISSING_COVENANT"
+    | "NOT_APPLICABLE"
+    | "WAIVED_BY_COUNSEL"
+    | "AUDIT_ERROR"
+    | "UNVERIFIED_COVENANT";
   confidence_score: number;
   retrieval_grade: "CORRECT" | "AMBIGUOUS" | "INCORRECT";
   citations: CRAGCitation[];
