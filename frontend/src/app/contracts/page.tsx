@@ -16,36 +16,17 @@ export default function ContractsPage() {
   const [activeTab, setActiveTab] = useState<FilterTab>("all");
   const [isLoading, setIsLoading] = useState(true);
   const [isUploadOpen, setIsUploadOpen] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const loadContracts = async () => {
     setIsLoading(true);
+    setErrorMsg(null);
     try {
       const data = await api.listContracts(0, 100);
       setContracts(data);
-    } catch {
-      setContracts([
-        {
-          id: 1,
-          name: "Master_Services_Agreement_2026.pdf",
-          file_path: "data/contracts/1.pdf",
-          metadata: { size: 245000, pages: 18 },
-          created_at: new Date().toISOString(),
-        },
-        {
-          id: 2,
-          name: "Non_Disclosure_Mutual_v4.docx",
-          file_path: "data/contracts/2.docx",
-          metadata: { size: 84000, pages: 6 },
-          created_at: new Date(Date.now() - 86400000).toISOString(),
-        },
-        {
-          id: 3,
-          name: "Data_Processing_Addendum_GDPR.pdf",
-          file_path: "data/contracts/3.pdf",
-          metadata: { size: 128000, pages: 12 },
-          created_at: new Date(Date.now() - 172800000).toISOString(),
-        },
-      ]);
+    } catch (err: any) {
+      setContracts([]);
+      setErrorMsg(err?.message || "Failed to load contracts.");
     } finally {
       setIsLoading(false);
     }
@@ -56,19 +37,21 @@ export default function ContractsPage() {
   }, []);
 
   const handleDelete = async (id: string | number) => {
+    setErrorMsg(null);
     try {
       await api.deleteContract(id);
       setContracts((prev) => prev.filter((c) => c.id !== id));
-    } catch {
-      setContracts((prev) => prev.filter((c) => c.id !== id));
+    } catch (err: any) {
+      setErrorMsg(err?.message || "Failed to delete contract.");
     }
   };
 
   const filtered = contracts.filter((c) => {
     const matchesSearch = c.name.toLowerCase().includes(search.toLowerCase());
     if (!matchesSearch) return false;
-    if (activeTab === "pending") return String(c.id) === "1";
-    if (activeTab === "compliant") return String(c.id) !== "1";
+    const status = c.ingestion_status || "pending";
+    if (activeTab === "pending") return status === "pending" || status === "processing" || status === "failed";
+    if (activeTab === "compliant") return status === "completed";
     return true;
   });
 
@@ -77,6 +60,11 @@ export default function ContractsPage() {
       <Navbar onOpenUpload={() => setIsUploadOpen(true)} />
 
       <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 space-y-6">
+        {errorMsg && (
+          <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-xs font-mono text-rose-600 dark:text-rose-400">
+            {errorMsg}
+          </div>
+        )}
         {/* Header */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-3 border-b border-border">
           <div>

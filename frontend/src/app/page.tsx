@@ -24,29 +24,17 @@ export default function DashboardPage() {
   const [contracts, setContracts] = useState<Contract[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isUploadOpen, setIsUploadOpen] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const loadData = async () => {
     setIsLoading(true);
+    setErrorMsg(null);
     try {
       const data = await api.listContracts(0, 10);
       setContracts(data);
-    } catch {
-      setContracts([
-        {
-          id: 1,
-          name: "Master_Services_Agreement_2026.pdf",
-          file_path: "data/contracts/1.pdf",
-          metadata: { size: 245000, pages: 18 },
-          created_at: new Date().toISOString(),
-        },
-        {
-          id: 2,
-          name: "Non_Disclosure_Mutual_v4.docx",
-          file_path: "data/contracts/2.docx",
-          metadata: { size: 84000, pages: 6 },
-          created_at: new Date(Date.now() - 86400000).toISOString(),
-        },
-      ]);
+    } catch (err: any) {
+      setContracts([]);
+      setErrorMsg(err?.message || "Failed to load contracts.");
     } finally {
       setIsLoading(false);
     }
@@ -61,42 +49,49 @@ export default function DashboardPage() {
       <Navbar onOpenUpload={() => setIsUploadOpen(true)} />
 
       <StatsBar
-        totalContracts={contracts.length || 2}
-        totalClauses={1420}
-        avgCompliance={94.2}
-        pendingReviews={1}
+        totalContracts={contracts.length}
+        totalClauses={0}
+        avgCompliance={0}
+        pendingReviews={contracts.filter((c) => (c.ingestion_status || "pending") !== "completed").length}
       />
 
       <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 space-y-6">
+        {errorMsg && (
+          <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-xs font-mono text-rose-600 dark:text-rose-400">
+            {errorMsg}
+          </div>
+        )}
         {/* Urgent Action Required Banner */}
-        <div className="bg-surface border border-amber-500/30 rounded-xl p-4 sm:p-5 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 shadow-xs">
-          <div className="space-y-1.5 min-w-0">
-            <div className="flex items-center space-x-2">
-              <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span>
-              <span className="font-mono text-xs uppercase tracking-wider text-amber-600 dark:text-amber-400 font-semibold">
-                Action Required • Legal Review
-              </span>
+        {contracts.length > 0 && (
+          <div className="bg-surface border border-amber-500/30 rounded-xl p-4 sm:p-5 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 shadow-xs">
+            <div className="space-y-1.5 min-w-0">
+              <div className="flex items-center space-x-2">
+                <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span>
+                <span className="font-mono text-xs uppercase tracking-wider text-amber-600 dark:text-amber-400 font-semibold">
+                  Action Required • Legal Review
+                </span>
+              </div>
+              <h2 className="text-sm sm:text-base font-semibold text-foreground">
+                {contracts[0].name}
+              </h2>
+              <p className="text-xs text-foreground-secondary">
+                Ready for compliance review and AI audit verification.
+              </p>
             </div>
-            <h2 className="text-sm sm:text-base font-semibold text-foreground">
-              Master_Services_Agreement_2026.pdf requires arbitration
-            </h2>
-            <p className="text-xs text-foreground-secondary">
-              Deviations detected against Standard Enterprise Policy: Limitation of Liability cap uncapped.
-            </p>
-          </div>
 
-          <div className="flex items-center space-x-3 w-full md:w-auto shrink-0">
-            <Link
-              href="/contracts/1"
-              prefetch={true}
-              className="w-full md:w-auto inline-flex items-center justify-center space-x-2 px-4 py-2.5 min-h-[40px] rounded-lg bg-foreground text-canvas font-medium text-xs transition-opacity hover:opacity-90 shadow-xs"
-            >
-              <Shield className="w-4 h-4" />
-              <span>Launch Reviewer</span>
-              <ArrowUpRight className="w-3.5 h-3.5" />
-            </Link>
+            <div className="flex items-center space-x-3 w-full md:w-auto shrink-0">
+              <Link
+                href={`/contracts/${contracts[0].id}`}
+                prefetch={true}
+                className="w-full md:w-auto inline-flex items-center justify-center space-x-2 px-4 py-2.5 min-h-[40px] rounded-lg bg-foreground text-canvas font-medium text-xs transition-opacity hover:opacity-90 shadow-xs"
+              >
+                <Shield className="w-4 h-4" />
+                <span>Launch Reviewer</span>
+                <ArrowUpRight className="w-3.5 h-3.5" />
+              </Link>
+            </div>
           </div>
-        </div>
+        )}
 
         {/* 2-Column Responsive Cockpit: Action Queue & Recent Activity */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">

@@ -79,61 +79,17 @@ export default function EvalsPage() {
     loadContracts();
   }, []);
 
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
   const loadEvals = async (contract: ContractOption) => {
     setIsLoading(true);
+    setErrorMsg(null);
     try {
       const data = await api.getContractEvals(contract.id);
-      if (data && data.length > 0) {
-        setEvals(data);
-      } else {
-        setEvals([
-          {
-            id: 101,
-            contract_id: contract.id,
-            metric_name: "compliance_score",
-            value: contract.name.includes("NDA") ? 0.965 : contract.name.includes("SLA") ? 0.912 : 0.942,
-            timestamp: new Date().toISOString(),
-          },
-          {
-            id: 102,
-            contract_id: contract.id,
-            metric_name: "risk_score",
-            value: contract.name.includes("NDA") ? 0.12 : contract.name.includes("SLA") ? 0.28 : 0.33,
-            timestamp: new Date().toISOString(),
-          },
-          {
-            id: 103,
-            contract_id: contract.id,
-            metric_name: "iteration_count",
-            value: 1,
-            timestamp: new Date().toISOString(),
-          },
-        ]);
-      }
-    } catch {
-      setEvals([
-        {
-          id: 101,
-          contract_id: contract.id,
-          metric_name: "compliance_score",
-          value: 0.942,
-          timestamp: new Date().toISOString(),
-        },
-        {
-          id: 102,
-          contract_id: contract.id,
-          metric_name: "risk_score",
-          value: 0.33,
-          timestamp: new Date().toISOString(),
-        },
-        {
-          id: 103,
-          contract_id: contract.id,
-          metric_name: "iteration_count",
-          value: 1,
-          timestamp: new Date().toISOString(),
-        },
-      ]);
+      setEvals(data || []);
+    } catch (err: any) {
+      setEvals([]);
+      setErrorMsg(err?.message || "Failed to load evaluation metrics.");
     } finally {
       setIsLoading(false);
     }
@@ -163,7 +119,7 @@ export default function EvalsPage() {
           </div>
 
           <a
-            href="http://localhost:8000/metrics"
+            href={`${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"}/metrics`}
             target="_blank"
             rel="noreferrer"
             className="inline-flex items-center space-x-2 px-3.5 py-2 min-h-[38px] rounded-lg bg-surface-secondary hover:bg-surface-tertiary text-foreground border border-border text-xs font-medium transition-colors shadow-xs self-start sm:self-auto"

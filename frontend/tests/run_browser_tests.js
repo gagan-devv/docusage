@@ -109,14 +109,14 @@ async function runBrowserFlows() {
     console.log("FLOW 3: Split-Screen Legal Reviewer & HITL Decision Dock");
     console.log("=======================================================");
     await page.goto(`${BASE_URL}/contracts/1`, { waitUntil: "networkidle" });
-    await page.waitForSelector("text=LangGraph AI Inspector");
+    await page.waitForSelector("text=CRAG Compliance Inspector");
     await page.waitForSelector("text=Master_Services_Agreement_2026.pdf");
     await page.waitForSelector("text=Limitation of Liability Cap");
 
     console.log("✓ Split screen panes verified (DocumentViewer + PolicyInspector)");
 
     // Test selecting a highlighted deviation clause
-    const deviationClause = page.locator("text=Section 8.2 - Limitation of Liability").first();
+    const deviationClause = page.locator("text=Limitation of Liability").first();
     await deviationClause.click();
     console.log("✓ Clicked highlighted deviation clause in DocumentViewer");
 
@@ -164,7 +164,7 @@ async function runBrowserFlows() {
     console.log("\n=======================================================");
     console.log("FLOW 5: Audit Evaluations & Chrome DevTools Metrics");
     console.log("=======================================================");
-    await page.click("text=Evals & Metrics");
+    await page.click("text=Analytics");
     await page.waitForSelector("text=Audit Evaluations & Observability");
     await page.waitForSelector("text=compliance_score");
 

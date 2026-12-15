@@ -9,6 +9,18 @@ and this project adheres to Semantic Versioning.
 
 ---
 
+## [Unreleased] - 2026-12-15 05:34:00 UTC+05:30
+
+### Fixed
+- **Phase 5C — Dashboard, Contracts, Policies, Evals & Browser Test Repair**:
+  - Removed fabricated fallback contracts/metrics/policies and fake local mutations across `frontend/src/app/page.tsx`, `frontend/src/app/contracts/page.tsx`, `frontend/src/app/policies/page.tsx`, `frontend/src/app/policies/new/page.tsx`, `frontend/src/app/evals/page.tsx`, and `frontend/src/components/contracts/AccessGrantModal.tsx`; API errors now surface explicit error banners and preserve server truth without deleting rows or redirecting.
+  - Fixed `contracts/page.tsx` status tab filtering to use `c.ingestion_status` instead of `String(c.id) === "1"`.
+  - Replaced hardcoded `http://localhost:8000/metrics` link in `evals/page.tsx` with `NEXT_PUBLIC_API_URL`.
+  - Repaired the 3 stale selectors in `frontend/tests/run_browser_tests.js`.
+  - Added `frontend/tests/pages_fail_closed.test.tsx` (10/10 Vitest files, 32/32 tests passing, `tsc --noEmit` exit 0).
+
+---
+
 ## [Unreleased] - 2026-12-15 05:29:00 UTC+05:30
 
 ### Fixed

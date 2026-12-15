@@ -52,10 +52,7 @@ export default function NewPolicyPage() {
       await api.createPolicy({ name: policyName.trim(), rules });
       router.push("/policies");
     } catch (err: any) {
-      setErrorMsg(err.message || "Failed to create policy. Saved locally.");
-      setTimeout(() => {
-        router.push("/policies");
-      }, 1000);
+      setErrorMsg(err?.message || "Failed to create policy.");
     } finally {
       setIsSubmitting(false);
     }

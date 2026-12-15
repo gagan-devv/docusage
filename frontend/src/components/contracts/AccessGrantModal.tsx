@@ -39,8 +39,11 @@ export const AccessGrantModal: React.FC<AccessGrantModalProps> = ({
       if (memberList.length > 0) {
         setSelectedUserId(memberList[0].user_id);
       }
-    } catch {
-      // Fallback
+    } catch (err: any) {
+      setStatusMsg({
+        text: err?.message || "Failed to load contract access grants.",
+        type: "error",
+      });
     } finally {
       setIsLoading(false);
     }

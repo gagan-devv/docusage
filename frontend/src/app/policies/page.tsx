@@ -18,23 +18,17 @@ export default function PoliciesPage() {
   const [ruleQuery, setRuleQuery] = useState("");
   const [rules, setRules] = useState<PolicyRule[]>([]);
 
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
   const loadPolicies = async () => {
     setIsLoading(true);
+    setErrorMsg(null);
     try {
       const data = await api.listPolicies();
       setPolicies(data);
-    } catch {
-      setPolicies([
-        {
-          id: 1,
-          name: "Standard Enterprise Procurement Policy 2026",
-          rules: [
-            { name: "Limitation of Liability Cap", query: "limitation of liability cap aggregate liability", threshold: 0.8 },
-            { name: "Governing Law (New York)", query: "governing law jurisdiction New York", threshold: 0.85 },
-            { name: "Mutual Indemnification", query: "indemnify hold harmless mutual third party claims", threshold: 0.75 },
-          ],
-        },
-      ]);
+    } catch (err: any) {
+      setPolicies([]);
+      setErrorMsg(err?.message || "Failed to load compliance policies.");
     } finally {
       setIsLoading(false);
     }
@@ -57,28 +51,25 @@ export default function PoliciesPage() {
 
   const handleSavePolicy = async () => {
     if (!newPolicyName.trim() || rules.length === 0) return;
+    setErrorMsg(null);
     try {
       const created = await api.createPolicy({ name: newPolicyName.trim(), rules });
       setPolicies([created, ...policies]);
-    } catch {
-      const fallback: Policy = {
-        id: Date.now(),
-        name: newPolicyName.trim(),
-        rules: [...rules],
-      };
-      setPolicies([fallback, ...policies]);
+      setIsCreating(false);
+      setNewPolicyName("");
+      setRules([]);
+    } catch (err: any) {
+      setErrorMsg(err?.message || "Failed to create policy.");
     }
-    setIsCreating(false);
-    setNewPolicyName("");
-    setRules([]);
   };
 
   const handleDelete = async (id: number) => {
+    setErrorMsg(null);
     try {
       await api.deletePolicy(id);
       setPolicies(policies.filter((p) => p.id !== id));
-    } catch {
-      setPolicies(policies.filter((p) => p.id !== id));
+    } catch (err: any) {
+      setErrorMsg(err?.message || "Failed to delete policy.");
     }
   };
 
@@ -87,6 +78,11 @@ export default function PoliciesPage() {
       <Navbar />
 
       <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 space-y-6">
+        {errorMsg && (
+          <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-xs font-mono text-rose-600 dark:text-rose-400">
+            {errorMsg}
+          </div>
+        )}
         {/* Header */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-3 border-b border-border">
           <div>
