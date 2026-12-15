@@ -27,7 +27,7 @@ SUPPORTED_PROVIDERS = [
         "name": "Google Gemini",
         "requires_api_key": True,
         "llm_models": ["gemini-1.5-pro", "gemini-1.5-flash", "gemini-2.0-flash-exp"],
-        "embedding_models": ["models/embedding-001", "sentence-transformers/all-mpnet-base-v2"],
+        "embedding_models": ["gemini-embedding-001", "text-embedding-004", "models/embedding-001", "sentence-transformers/all-mpnet-base-v2"],
     },
     {
         "id": "ollama",

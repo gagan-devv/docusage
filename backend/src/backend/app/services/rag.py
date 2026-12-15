@@ -1,12 +1,17 @@
 import json
 import re
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from sentence_transformers import SentenceTransformer
 
 from src.backend.app.config import settings
+from src.backend.app.services.embeddings import (
+    EmbeddingClient,
+    EmbeddingError,
+    create_api_embedding_client,
+)
 from src.backend.app.utils.db import get_db_connection, release_db_connection
 from src.backend.app.utils.metrics import rag_search_duration_seconds
 
@@ -21,11 +26,41 @@ class RetrievalError(Exception):
 
 
 _model: Optional[SentenceTransformer] = None
+_model_name: Optional[str] = None
+_api_client: Optional[EmbeddingClient] = None
+_api_client_key: Optional[Tuple[str, str, str, int]] = None
 
-def get_embedding_model() -> SentenceTransformer:
-    global _model
-    if _model is None:
+
+def _get_api_key_for_provider(provider: str) -> str:
+    key = (provider or "").strip().lower()
+    if key == "gemini":
+        return settings.gemini_api_key.get_secret_value()
+    return ""
+
+
+def get_embedding_model() -> EmbeddingClient:
+    """Return either the configured API embedding client or the in-memory SentenceTransformer."""
+    global _model, _model_name, _api_client, _api_client_key
+
+    if settings.use_api_embeddings:
+        provider = settings.embedding_api_provider
+        model_name = settings.embedding_api_model
+        api_key = _get_api_key_for_provider(provider)
+        dimensions = settings.embedding_dimensions
+        cache_key = (provider, model_name, api_key, dimensions)
+        if _api_client is None or _api_client_key != cache_key:
+            _api_client = create_api_embedding_client(
+                provider=provider,
+                model=model_name,
+                api_key=api_key,
+                dimensions=dimensions,
+            )
+            _api_client_key = cache_key
+        return _api_client
+
+    if _model is None or _model_name != settings.embedding_model_name:
         _model = SentenceTransformer(settings.embedding_model_name)
+        _model_name = settings.embedding_model_name
     return _model
 
 def chunk_contract(file_path: str, chunk_size: int = 512) -> List[str]:
@@ -78,6 +113,8 @@ def compute_cosine_similarity(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
     return float(np.dot(vec_a, vec_b) / (norm_a * norm_b))
 
 def generate_embeddings(chunks: List[str]) -> List[List[float]]:
+    if not chunks:
+        return []
     model = get_embedding_model()
     return model.encode(chunks).tolist()
 
