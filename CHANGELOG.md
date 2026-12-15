@@ -9,6 +9,16 @@ and this project adheres to Semantic Versioning.
 
 ---
 
+## [Unreleased] - 2026-12-15 05:38:00 UTC+05:30
+
+### Changed
+- **Phase 6 — Integrated Verification Gate & Documentation Sync**:
+  - Updated `README.md` to document the persistent PostgreSQL LangGraph checkpointer (`PostgresCheckpointSaver` / `AsyncPostgresSaver` + `contract_analysis_threads`) and unified deterministic offline test commands.
+  - Updated `backend/tests/test_security_and_settings.py` to mock `routes.auth.get_db_connection` with `FakePGConnection` for offline `get_current_user` active-user verification.
+  - Verified full deterministic offline gates: backend `120 passed, 0 failed, 0 skipped` (`pytest -c pytest.ini -m "not integration" -v`), frontend `10/10` test files (`32/32` tests) in Vitest, and `npx tsc --noEmit` exit `0`.
+
+---
+
 ## [Unreleased] - 2026-12-15 05:34:00 UTC+05:30
 
 ### Fixed

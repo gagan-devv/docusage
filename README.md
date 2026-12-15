@@ -66,7 +66,7 @@ Combining **LangGraph 1.2+** multi-agent state machines, **Corrective RAG (CRAG)
   - **Counsel Waiver Synthesis**: Counsel feedback during HITL review can waive or modify deviations (`WAIVED_BY_COUNSEL`) with dynamic risk score recalculation.
 
 - **Checkpointed Human-in-the-Loop (HITL) State Machine**:
-  - Implemented with **LangGraph 1.2+** using state checkpoints (`MemorySaver`).
+  - Implemented with **LangGraph 1.2+** using persistent PostgreSQL state checkpoints (`PostgresCheckpointSaver` / `AsyncPostgresSaver` backed by `contract_analysis_threads` with `FOR UPDATE` locking and fail-closed `CheckpointStoreError` handling).
   - Automatically pauses execution before `human_review` whenever contract risk score exceeds threshold ($> 0.3$).
   - Supports iterative refinement loops (`approve`, `reject`, `revise`) up to configurable safety limits (`max_iterations = 3`).
 
@@ -352,8 +352,8 @@ All requests modifying or accessing documents, policies, and settings require an
 The codebase maintains comprehensive test suites covering unit logic, property-based invariants, security guards, and frontend workflows:
 
 ```bash
-# 1. Run all backend test suites using uv (72 passing, 3 skipped)
-uv run pytest backend/tests/ -v
+# 1. Run all deterministic offline backend test suites
+.venv/bin/pytest -c pytest.ini -m "not integration" -v
 
 # 2. Run property-based invariant suites (Hypothesis)
 uv run pytest backend/tests/test_properties.py backend/tests/test_rbac_properties.py -v

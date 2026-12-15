@@ -5,6 +5,19 @@ from src.backend.app.main import app
 from src.backend.app.utils.security import encrypt_api_key, decrypt_api_key, mask_api_key
 
 from src.backend.app.utils.jwt import create_access_token
+from tests.fakes import FakePGConnection
+
+
+@pytest.fixture(autouse=True)
+def _mock_auth_active_user_db(monkeypatch):
+    def _auth_conn():
+        conn = FakePGConnection()
+        conn.add_handler("is_active", rows=[(True,)])
+        return conn
+
+    monkeypatch.setattr("src.backend.app.routes.auth.get_db_connection", _auth_conn)
+    monkeypatch.setattr("src.backend.app.routes.auth.release_db_connection", lambda c: None)
+
 
 client = TestClient(app)
 
