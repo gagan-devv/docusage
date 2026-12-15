@@ -1,23 +1,49 @@
 import asyncio
-from typing import TypedDict, List, Dict, Any, Optional, Union
-from langgraph.graph import StateGraph, END, START
-from langgraph.checkpoint.memory import MemorySaver
+import json
+import logging
+import uuid
+from typing import Any, Dict, List, Optional, TypedDict
 
-from src.backend.app.utils.db import get_db_connection, release_db_connection
-from src.backend.app.services.rag import retrieve_relevant_chunks_with_metadata
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.graph import END, START, StateGraph
+
+from src.backend.agents.checkpointer import CheckpointStoreError
 from src.backend.app.services.crag import (
+    CRAGFinding,
     execute_crag_audit_pipeline,
     refine_findings_with_feedback,
-    CRAGFinding
 )
+from src.backend.app.services.rag import retrieve_relevant_chunks_with_metadata
+from src.backend.app.utils.db import get_db_connection, release_db_connection
 from src.backend.app.utils.metrics import contract_evaluations_total
 from src.backend.app.utils.tracking import track_contract_evaluation
+
+logger = logging.getLogger("docusage.analyzer")
+
+
+class ContractNotFoundError(Exception):
+    """Raised when the requested contract does not exist."""
+
+
+class PolicyNotFoundError(Exception):
+    """Raised when the requested policy does not exist or has no rules."""
+
+
+class ThreadAlreadyFinalizedError(Exception):
+    """Raised when a human decision is submitted to a finalized or non-paused thread."""
+
+
+class ThreadNotFoundError(ValueError):
+    """Raised when a graph thread does not exist."""
 
 
 class ContractAnalysisState(TypedDict):
     contract_id: Any
     policy_id: int
     thread_id: str
+    org_id: Optional[str]
+    initiated_by_user_id: Optional[str]
+    audit_mode: str
     rules: List[Dict[str, Any]]
     retrieved_clauses: Dict[str, List[str]]
     candidate_chunks: Dict[str, List[Dict[str, Any]]]
@@ -25,7 +51,11 @@ class ContractAnalysisState(TypedDict):
     citations: List[Dict[str, Any]]
     deviations: List[Dict[str, Any]]
     risk_score: float
+    compliance_score: float
+    counsel_notes: Optional[str]
     status: str
+    error: Optional[str]
+    errors: List[str]
     human_action: Optional[str]  # 'approve', 'reject', 'revise'
     human_feedback: Optional[str]
     iteration_count: int
@@ -33,59 +63,45 @@ class ContractAnalysisState(TypedDict):
 
 
 def fetch_policy_rules(policy_id: int) -> List[Dict[str, Any]]:
-    """Fetch policy rules from the database or return fallback default rules."""
-    conn = None
+    """Fetch policy rules from the database; fail closed with PolicyNotFoundError if missing."""
+    conn = get_db_connection()
     try:
-        conn = get_db_connection()
         cursor = conn.cursor()
         cursor.execute("SELECT rules FROM policies WHERE id = %s", (policy_id,))
         row = cursor.fetchone()
         cursor.close()
-        if row and row[0]:
-            return row[0]
-    except Exception:
-        pass
     finally:
-        if conn:
-            release_db_connection(conn)
+        release_db_connection(conn)
 
-    # Default baseline rules if policy table has no entry yet
-    return [
-        {"name": "limitation_of_liability", "query": "limitation of liability cap indemnification", "threshold": 0.5},
-        {"name": "governing_law", "query": "governing law jurisdiction dispute resolution", "threshold": 0.5},
-        {"name": "termination", "query": "termination for convenience breach notice period", "threshold": 0.5}
-    ]
+    if not row or not row[0]:
+        raise PolicyNotFoundError(f"Policy {policy_id} not found or has no rules")
+    return row[0]
 
 
 def fetch_contract_metadata(contract_id: Any) -> Dict[str, Any]:
-    """Fetch contract name and metadata from database."""
+    """Fetch contract name, metadata, and contract_id from database; raise ContractNotFoundError if missing."""
     try:
-        import uuid
         valid_uuid = str(uuid.UUID(str(contract_id)))
-    except (ValueError, AttributeError):
-        return {"name": f"Contract_{contract_id}", "metadata": {}}
+    except (ValueError, AttributeError) as exc:
+        raise ContractNotFoundError(f"Invalid contract ID: {contract_id}") from exc
 
-    conn = None
+    conn = get_db_connection()
     try:
-        conn = get_db_connection()
         cursor = conn.cursor()
         cursor.execute("SELECT name, metadata FROM contracts WHERE id = %s", (valid_uuid,))
         row = cursor.fetchone()
         cursor.close()
-        if row:
-            return {"name": row[0], "metadata": row[1] or {}}
-    except Exception:
-        pass
     finally:
-        if conn:
-            release_db_connection(conn)
-    return {"name": f"Contract_{contract_id}", "metadata": {}}
+        release_db_connection(conn)
+
+    if not row:
+        raise ContractNotFoundError(f"Contract {contract_id} not found")
+    return {"contract_id": valid_uuid, "name": row[0], "metadata": row[1] or {}}
 
 
-def persist_eval_metric(contract_id: Any, metric_name: str, value: float):
+def persist_eval_metric(contract_id: Any, metric_name: str, value: float) -> None:
     """Save compliance or risk metric to evals table."""
     try:
-        import uuid
         valid_uuid = str(uuid.UUID(str(contract_id)))
     except (ValueError, AttributeError):
         return
@@ -96,7 +112,7 @@ def persist_eval_metric(contract_id: Any, metric_name: str, value: float):
         cursor = conn.cursor()
         cursor.execute(
             "INSERT INTO evals (contract_id, metric_name, value) VALUES (%s, %s, %s)",
-            (valid_uuid, metric_name, value)
+            (valid_uuid, metric_name, value),
         )
         conn.commit()
         cursor.close()
@@ -107,25 +123,89 @@ def persist_eval_metric(contract_id: Any, metric_name: str, value: float):
             release_db_connection(conn)
 
 
+def persist_thread_state(
+    thread_id: str,
+    contract_id: Any,
+    org_id: Optional[str],
+    policy_id: int,
+    created_by_user_id: Optional[str],
+    status: str,
+    last_result: Dict[str, Any],
+) -> None:
+    """Persist thread status and last_result JSONB into contract_analysis_threads."""
+    if not org_id:
+        return
+    try:
+        valid_contract_uuid = str(uuid.UUID(str(contract_id)))
+        valid_org_uuid = str(uuid.UUID(str(org_id)))
+        valid_user_uuid = str(uuid.UUID(str(created_by_user_id))) if created_by_user_id else None
+    except (ValueError, AttributeError):
+        return
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO contract_analysis_threads (
+                thread_id, contract_id, org_id, policy_id, created_by_user_id, status, last_result, updated_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, NOW())
+            ON CONFLICT (thread_id) DO UPDATE SET
+                status = EXCLUDED.status,
+                last_result = EXCLUDED.last_result,
+                updated_at = NOW()
+            """,
+            (
+                thread_id,
+                valid_contract_uuid,
+                valid_org_uuid,
+                policy_id,
+                valid_user_uuid,
+                status,
+                json.dumps(last_result, default=str),
+            ),
+        )
+        conn.commit()
+        cursor.close()
+    except Exception as exc:
+        logger.warning("Failed to persist thread state for %s: %s", thread_id, exc)
+    finally:
+        if conn:
+            release_db_connection(conn)
+
+
 # ----------------------------------------------------------------------
 # Graph Node Implementations (Corrective RAG - CRAG)
 # ----------------------------------------------------------------------
 
-def retriever_node(state: ContractAnalysisState) -> Dict[str, Any]:
+
+async def retriever_node(state: ContractAnalysisState) -> Dict[str, Any]:
     """Agent Node: Retrieves candidate chunks relevant to each policy rule."""
     contract_id = state["contract_id"]
     rules = state.get("rules") or fetch_policy_rules(state["policy_id"])
-    
-    retrieved_texts = {}
-    candidate_chunks = {}
-    
+    # Validate contract exists early so ContractNotFoundError surfaces cleanly
+    fetch_contract_metadata(contract_id)
+
+    retrieved_texts: Dict[str, List[str]] = {}
+    candidate_chunks: Dict[str, List[Dict[str, Any]]] = {}
+
     for rule in rules:
         r_name = rule.get("name", "rule")
         query = rule.get("query", r_name)
         try:
             chunks = retrieve_relevant_chunks_with_metadata(query, contract_id, top_k=3)
-        except Exception:
-            chunks = []
+        except Exception as exc:
+            err_msg = f"Retrieval failed for rule '{r_name}': {exc}"
+            logger.error(err_msg)
+            return {
+                "rules": rules,
+                "retrieved_clauses": retrieved_texts,
+                "candidate_chunks": candidate_chunks,
+                "status": "FAILED",
+                "error": err_msg,
+                "errors": [*state.get("errors", []), err_msg],
+            }
         candidate_chunks[r_name] = chunks
         retrieved_texts[r_name] = [c.get("text", "") for c in chunks]
 
@@ -133,108 +213,94 @@ def retriever_node(state: ContractAnalysisState) -> Dict[str, Any]:
         "rules": rules,
         "retrieved_clauses": retrieved_texts,
         "candidate_chunks": candidate_chunks,
-        "status": "retrieved"
+        "status": "retrieved",
     }
 
 
-def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
-    """Agent Node: Audits chunks using Corrective RAG (CRAG) with confidence grading and citations."""
-    rules = state.get("rules", [])
-    candidate_chunks = state.get("candidate_chunks", {})
-    contract_meta = fetch_contract_metadata(state["contract_id"])
-    
-    # Run async CRAG audit pipeline synchronously within worker/node
-    try:
-        try:
-            loop = asyncio.get_event_loop()
-        except RuntimeError:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            
-        if loop.is_running():
-            # In an already running loop (FastAPI ASGI context)
-            import concurrent.futures
-            with concurrent.futures.ThreadPoolExecutor() as pool:
-                findings: List[CRAGFinding] = pool.submit(
-                    asyncio.run,
-                    execute_crag_audit_pipeline(rules, candidate_chunks, contract_meta)
-                ).result()
-        else:
-            findings = loop.run_until_complete(
-                execute_crag_audit_pipeline(rules, candidate_chunks, contract_meta)
-            )
-    except Exception as e:
-        # Fallback if async execution encounters unexpected threading issue
-        findings = []
-
+def _findings_to_deviations(findings: List[CRAGFinding]) -> List[Dict[str, Any]]:
     deviations = []
-    all_citations = []
-    satisfied_count = 0
-
-    for finding in findings:
-        f_dict = finding.model_dump()
-        all_citations.extend(f_dict.get("citations", []))
-        
-        if finding.status in ("DEVIATION", "MISSING_COVENANT"):
-            deviations.append({
-                "rule": finding.rule_name,
-                "risk": "HIGH" if finding.status == "DEVIATION" else "MEDIUM",
-                "reason": finding.rationale,
-                "status": finding.status,
-                "confidence_score": finding.confidence_score,
-                "citations": f_dict.get("citations", []),
-                "suggested_redline": finding.suggested_redline
-            })
-        else:
-            satisfied_count += 1
-
-    total_rules = max(1, len(rules)) if rules else max(1, len(findings))
-    # Risk score: fraction of rules deviating or unfulfilled
-    risk_score = float((total_rules - satisfied_count) / total_rules)
-    
-    # Factor in previous human feedback if iterating via LLM refinement synthesis
-    if state.get("human_action") == "revise" and state.get("human_feedback"):
-        try:
-            if loop.is_running():
-                import concurrent.futures
-                with concurrent.futures.ThreadPoolExecutor() as pool:
-                    refine_res = pool.submit(
-                        asyncio.run,
-                        refine_findings_with_feedback(
-                            state.get("human_feedback", ""),
-                            findings,
-                            contract_meta.get("name", "document")
-                        )
-                    ).result()
-            else:
-                refine_res = loop.run_until_complete(
-                    refine_findings_with_feedback(
-                        state.get("human_feedback", ""),
-                        findings,
-                        contract_meta.get("name", "document")
-                    )
-                )
-            findings = refine_res.get("findings", findings)
-            risk_score = refine_res.get("risk_score", risk_score)
-            
-            # Rebuild deviations from refined findings
-            deviations = [
+    for f in findings:
+        if f.status in ("DEVIATION", "MISSING_COVENANT"):
+            deviations.append(
                 {
                     "rule": f.rule_name,
-                    "risk": "HIGH" if f.status == "DEVIATION" else "MEDIUM" if f.status == "MISSING_COVENANT" else "LOW",
+                    "risk": "HIGH" if f.status == "DEVIATION" else "MEDIUM",
                     "reason": f.rationale,
                     "status": f.status,
                     "confidence_score": f.confidence_score,
                     "citations": f.model_dump().get("citations", []),
-                    "suggested_redline": f.suggested_redline
+                    "suggested_redline": f.suggested_redline,
                 }
-                for f in findings
-                if f.status in ("DEVIATION", "MISSING_COVENANT", "WAIVED_BY_COUNSEL")
-            ]
-        except Exception as e:
-            # Fallback heuristic waiver
-            risk_score = max(0.0, risk_score - 0.2)
+            )
+    return deviations
 
+
+def _collect_citations(findings: List[CRAGFinding]) -> List[Dict[str, Any]]:
+    citations: List[Dict[str, Any]] = []
+    for f in findings:
+        citations.extend(f.model_dump().get("citations", []))
+    return citations
+
+
+def _compute_risk_score(findings: List[CRAGFinding], rules: List[Dict[str, Any]]) -> float:
+    total_rules = max(1, len(rules)) if rules else max(1, len(findings))
+    unfulfilled = sum(1 for f in findings if f.status in ("DEVIATION", "MISSING_COVENANT"))
+    return float(unfulfilled / total_rules)
+
+
+async def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
+    """Agent Node: Audits chunks using CRAG or refines prior findings with counsel feedback."""
+    if state.get("status") == "FAILED" or state.get("error"):
+        return {"status": "FAILED"}
+
+    rules = state.get("rules", [])
+    candidate_chunks = state.get("candidate_chunks", {})
+    contract_meta = fetch_contract_metadata(state["contract_id"])
+    counsel_notes = state.get("counsel_notes")
+
+    is_revision = state.get("human_action") == "revise" and bool(state.get("crag_findings"))
+
+    if is_revision:
+        findings = [CRAGFinding(**f) for f in state["crag_findings"]]
+        risk_score = _compute_risk_score(findings, rules)
+        if state.get("human_feedback"):
+            try:
+                refine_res = await refine_findings_with_feedback(
+                    state.get("human_feedback", ""),
+                    findings,
+                    contract_meta.get("name", "document"),
+                )
+                findings = refine_res.get("findings", findings)
+                risk_score = refine_res.get("risk_score", risk_score)
+                counsel_notes = refine_res.get("counsel_notes", counsel_notes)
+            except Exception as exc:
+                err_msg = f"Refinement failed: {exc}"
+                logger.error(err_msg)
+                return {
+                    "status": "FAILED",
+                    "error": err_msg,
+                    "errors": [*state.get("errors", []), err_msg],
+                    "human_action": None,
+                    "human_feedback": None,
+                }
+    else:
+        try:
+            findings = await execute_crag_audit_pipeline(rules, candidate_chunks, contract_meta)
+        except Exception as exc:
+            err_msg = f"CRAG audit pipeline failed: {exc}"
+            logger.error(err_msg)
+            return {
+                "crag_findings": [],
+                "citations": [],
+                "deviations": [],
+                "status": "FAILED",
+                "error": err_msg,
+                "errors": [*state.get("errors", []), err_msg],
+            }
+        risk_score = _compute_risk_score(findings, rules)
+
+    all_citations = _collect_citations(findings)
+    deviations = _findings_to_deviations(findings)
     iteration = state.get("iteration_count", 0) + 1
 
     return {
@@ -242,18 +308,24 @@ def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
         "citations": all_citations,
         "deviations": deviations,
         "risk_score": risk_score,
+        "compliance_score": float(1.0 - risk_score),
+        "counsel_notes": counsel_notes,
         "iteration_count": iteration,
-        "status": "audited"
+        "human_action": None,
+        "human_feedback": None,
+        "status": "audited",
     }
 
 
 def should_require_human_review(state: ContractAnalysisState) -> str:
-    """Routing condition: check if risk exceeds auto-approval threshold with calibrated confidence."""
+    """Routing condition: terminate on FAILED; route to human_review or finalize."""
+    if state.get("status") == "FAILED" or state.get("error"):
+        return "failed"
+
     max_iter = state.get("max_iterations", 3)
     if state.get("iteration_count", 0) > max_iter:
         return "finalize"
 
-    # Route to human review if overall risk score exceeds threshold or if any high-risk deviation has calibrated confidence >= 0.75
     deviations = state.get("deviations", [])
     has_high_risk_deviation = any(
         d.get("risk") == "HIGH" and d.get("confidence_score", 0.0) >= 0.75
@@ -265,37 +337,45 @@ def should_require_human_review(state: ContractAnalysisState) -> str:
 
 
 def human_review_node(state: ContractAnalysisState) -> Dict[str, Any]:
-    """Human-in-the-loop Node: Resumes when human legal counsel supplies decision."""
+    """Human-in-the-loop Node: Records human legal counsel decision."""
     action = state.get("human_action", "pending")
     return {
-        "status": f"human_decision_{action}"
+        "status": f"human_decision_{action}",
     }
 
 
 def route_human_decision(state: ContractAnalysisState) -> str:
-    """Route based on human action: 'revise' triggers refinement loop; others finalize."""
+    """Route based on human action: 'revise' triggers refinement loop up to max_iterations."""
     action = state.get("human_action")
-    if action == "revise" and state.get("iteration_count", 0) < state.get("max_iterations", 3):
+    if action == "revise" and state.get("iteration_count", 0) <= state.get("max_iterations", 3):
         return "refine"
     return "finalize"
 
 
 def refinement_node(state: ContractAnalysisState) -> Dict[str, Any]:
-    """Remediation Node: Adjusts analysis state with human counsel input and re-runs audit."""
+    """Remediation Node: Marks state as refining with counsel feedback."""
     return {
-        "status": "refining_with_feedback"
+        "status": "refining_with_feedback",
     }
 
 
 def finalizer_node(state: ContractAnalysisState) -> Dict[str, Any]:
-    """Finalizer Node: Logs compliance and audit metrics to database."""
+    """Finalizer Node: Computes final status & logs compliance/audit metrics."""
+    if state.get("status") == "FAILED" or state.get("error"):
+        return {"status": "FAILED"}
+
     compliance_score = float(1.0 - state.get("risk_score", 0.0))
-    if state.get("human_action") == "reject":
+    human_action = state.get("human_action")
+    findings = state.get("crag_findings", [])
+
+    if human_action == "reject":
         final_status = "REJECTED_BY_LEGAL"
         compliance_score = 0.0
-    elif state.get("human_action") == "approve":
+    elif human_action == "approve":
         final_status = "APPROVED_BY_LEGAL"
         compliance_score = max(compliance_score, 0.9)
+    elif any(f.get("status") == "WAIVED_BY_COUNSEL" for f in findings):
+        final_status = "WAIVED_BY_COUNSEL"
     else:
         final_status = "AUTO_COMPLETED"
 
@@ -313,18 +393,19 @@ def finalizer_node(state: ContractAnalysisState) -> Dict[str, Any]:
         metrics={
             "compliance_score": compliance_score,
             "risk_score": float(state.get("risk_score", 0.0)),
-            "iteration_count": float(state.get("iteration_count", 1))
+            "iteration_count": float(state.get("iteration_count", 1)),
         },
         params={
             "final_status": final_status,
-            "human_action": str(state.get("human_action") or "none"),
-            "deviations_count": len(state.get("deviations", []))
-        }
+            "human_action": str(human_action or "none"),
+            "deviations_count": len(state.get("deviations", [])),
+        },
     )
 
     return {
         "status": final_status,
-        "risk_score": state.get("risk_score", 0.0)
+        "risk_score": state.get("risk_score", 0.0),
+        "compliance_score": compliance_score,
     }
 
 
@@ -332,10 +413,13 @@ def finalizer_node(state: ContractAnalysisState) -> Dict[str, Any]:
 # Graph Factory & Manager
 # ----------------------------------------------------------------------
 
-def create_contract_analysis_graph(checkpointer: Optional[MemorySaver] = None):
-    """Build and compile the LangGraph workflow with interrupt_before on human_review."""
+
+def create_contract_analysis_graph(checkpointer: BaseCheckpointSaver):
+    """Build and compile the LangGraph workflow with an explicit persistent checkpointer."""
     if checkpointer is None:
-        checkpointer = MemorySaver()
+        raise CheckpointStoreError(
+            "A persistent checkpointer is required; MemorySaver fallback is disabled."
+        )
 
     builder = StateGraph(ContractAnalysisState)
     builder.add_node("retriever", retriever_node)
@@ -346,22 +430,19 @@ def create_contract_analysis_graph(checkpointer: Optional[MemorySaver] = None):
 
     builder.add_edge(START, "retriever")
     builder.add_edge("retriever", "auditor")
-    
-    # Conditional routing after auditor
+
     builder.add_conditional_edges(
         "auditor",
         should_require_human_review,
-        {"human_review": "human_review", "finalize": "finalize"}
+        {"human_review": "human_review", "finalize": "finalize", "failed": END},
     )
 
-    # Conditional routing after human decision
     builder.add_conditional_edges(
         "human_review",
         route_human_decision,
-        {"refine": "refine", "finalize": "finalize"}
+        {"refine": "refine", "finalize": "finalize"},
     )
 
-    # Loop back from refine to auditor
     builder.add_edge("refine", "auditor")
     builder.add_edge("finalize", END)
 
@@ -371,16 +452,41 @@ def create_contract_analysis_graph(checkpointer: Optional[MemorySaver] = None):
 class ContractAnalysisEngine:
     """High-level facade orchestrating iterative human-in-the-loop contract reviews with CRAG."""
 
-    def __init__(self):
-        self.memory = MemorySaver()
-        self.graph = create_contract_analysis_graph(checkpointer=self.memory)
+    def __init__(self, checkpointer: Optional[BaseCheckpointSaver] = None):
+        if checkpointer is None:
+            raise CheckpointStoreError(
+                "ContractAnalysisEngine requires an explicit checkpointer; MemorySaver fallback is disabled."
+            )
+        self.checkpointer = checkpointer
+        self.graph = create_contract_analysis_graph(checkpointer=self.checkpointer)
 
-    def start_review(self, contract_id: Any, policy_id: int, thread_id: str) -> Dict[str, Any]:
+    def _format_response(self, thread_id: str, snapshot: Any) -> Dict[str, Any]:
+        next_nodes = list(snapshot.next) if snapshot and snapshot.next else []
+        return {
+            "thread_id": thread_id,
+            "is_interrupted": "human_review" in next_nodes,
+            "next_step": next_nodes,
+            "state": snapshot.values,
+        }
+
+    async def astart_review(
+        self,
+        contract_id: Any,
+        policy_id: int,
+        thread_id: str,
+        *,
+        org_id: Optional[str] = None,
+        initiated_by_user_id: Optional[str] = None,
+        audit_mode: str = "standard",
+    ) -> Dict[str, Any]:
         config = {"configurable": {"thread_id": thread_id}}
         initial_state: ContractAnalysisState = {
             "contract_id": contract_id,
             "policy_id": policy_id,
             "thread_id": thread_id,
+            "org_id": org_id,
+            "initiated_by_user_id": initiated_by_user_id,
+            "audit_mode": audit_mode,
             "rules": [],
             "retrieved_clauses": {},
             "candidate_chunks": {},
@@ -388,64 +494,100 @@ class ContractAnalysisEngine:
             "citations": [],
             "deviations": [],
             "risk_score": 0.0,
+            "compliance_score": 1.0,
+            "counsel_notes": None,
             "status": "started",
+            "error": None,
+            "errors": [],
             "human_action": None,
             "human_feedback": None,
             "iteration_count": 0,
-            "max_iterations": 3
+            "max_iterations": 3,
         }
 
-        # Run up to interrupt or completion
-        result = self.graph.invoke(initial_state, config)
-        snapshot = self.graph.get_state(config)
-        next_nodes = snapshot.next
+        await self.graph.ainvoke(initial_state, config)
+        snapshot = await self.graph.aget_state(config)
+        resp = self._format_response(thread_id, snapshot)
+        persist_thread_state(
+            thread_id=thread_id,
+            contract_id=contract_id,
+            org_id=org_id,
+            policy_id=policy_id,
+            created_by_user_id=initiated_by_user_id,
+            status=snapshot.values.get("status", "started"),
+            last_result=snapshot.values,
+        )
+        return resp
 
-        is_interrupted = "human_review" in next_nodes
-        return {
-            "thread_id": thread_id,
-            "is_interrupted": is_interrupted,
-            "next_step": list(next_nodes),
-            "state": snapshot.values
-        }
+    async def asubmit_human_decision(
+        self,
+        thread_id: str,
+        action: str,
+        feedback: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        config = {"configurable": {"thread_id": thread_id}}
+        snapshot = await self.graph.aget_state(config)
+        if not snapshot.values:
+            raise ThreadNotFoundError(f"No active session for thread_id: {thread_id}")
+        if "human_review" not in (snapshot.next or ()):
+            raise ThreadAlreadyFinalizedError(
+                f"Thread '{thread_id}' is already finalized or not awaiting human review"
+            )
+
+        await self.graph.aupdate_state(
+            config,
+            {"human_action": action, "human_feedback": feedback},
+        )
+        await self.graph.ainvoke(None, config)
+        final_snapshot = await self.graph.aget_state(config)
+        resp = self._format_response(thread_id, final_snapshot)
+        values = final_snapshot.values
+        persist_thread_state(
+            thread_id=thread_id,
+            contract_id=values.get("contract_id"),
+            org_id=values.get("org_id"),
+            policy_id=values.get("policy_id", 1),
+            created_by_user_id=values.get("initiated_by_user_id"),
+            status=values.get("status", "unknown"),
+            last_result=values,
+        )
+        return resp
+
+    async def aget_state(self, thread_id: str) -> Optional[Dict[str, Any]]:
+        config = {"configurable": {"thread_id": thread_id}}
+        snapshot = await self.graph.aget_state(config)
+        if not snapshot or not snapshot.values:
+            return None
+        return self._format_response(thread_id, snapshot)
+
+    def start_review(
+        self,
+        contract_id: Any,
+        policy_id: int,
+        thread_id: str,
+        *,
+        org_id: Optional[str] = None,
+        initiated_by_user_id: Optional[str] = None,
+        audit_mode: str = "standard",
+    ) -> Dict[str, Any]:
+        return asyncio.run(
+            self.astart_review(
+                contract_id,
+                policy_id,
+                thread_id,
+                org_id=org_id,
+                initiated_by_user_id=initiated_by_user_id,
+                audit_mode=audit_mode,
+            )
+        )
 
     def submit_human_decision(
         self,
         thread_id: str,
-        action: str,  # 'approve', 'reject', 'revise'
-        feedback: Optional[str] = None
+        action: str,
+        feedback: Optional[str] = None,
     ) -> Dict[str, Any]:
-        config = {"configurable": {"thread_id": thread_id}}
-        snapshot = self.graph.get_state(config)
-        if not snapshot.values:
-            raise ValueError(f"No active session for thread_id: {thread_id}")
-
-        # Update state with human input as the human_review node
-        self.graph.update_state(
-            config,
-            {"human_action": action, "human_feedback": feedback},
-            as_node="human_review"
-        )
-
-        # Resume execution until next interrupt or END
-        self.graph.invoke(None, config)
-        final_snapshot = self.graph.get_state(config)
-        next_nodes = final_snapshot.next
-
-        return {
-            "thread_id": thread_id,
-            "is_interrupted": "human_review" in next_nodes,
-            "next_step": list(next_nodes),
-            "state": final_snapshot.values
-        }
+        return asyncio.run(self.asubmit_human_decision(thread_id, action, feedback))
 
     def get_state(self, thread_id: str) -> Optional[Dict[str, Any]]:
-        config = {"configurable": {"thread_id": thread_id}}
-        snapshot = self.graph.get_state(config)
-        if not snapshot.values:
-            return None
-        return {
-            "thread_id": thread_id,
-            "is_interrupted": "human_review" in snapshot.next,
-            "next_step": list(snapshot.next),
-            "state": snapshot.values
-        }
+        return asyncio.run(self.aget_state(thread_id))

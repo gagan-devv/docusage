@@ -1,16 +1,88 @@
-from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, Response, Query
+from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, Response, Query, Request
+from fastapi.responses import JSONResponse
 from src.backend.app.services.contracts import save_contract, get_contract
 from src.backend.app.models.contracts import ContractCreate, ContractResponse, EvalResponse
 from src.backend.app.routes.auth import get_current_user, get_accessible_contract_id, get_admin_contract_id
-from src.backend.app.services.rbac import CurrentUser
+from src.backend.app.services.rbac import CurrentUser, check_contract_access
+from src.backend.app.utils.db import get_db_connection, release_db_connection
 from typing import List, Optional, Literal
 from pydantic import BaseModel
-from src.backend.agents.analyzer import ContractAnalysisEngine
+from src.backend.agents.analyzer import (
+    ContractAnalysisEngine,
+    ContractNotFoundError,
+    PolicyNotFoundError,
+    ThreadAlreadyFinalizedError,
+    ThreadNotFoundError,
+)
+from src.backend.agents.checkpointer import CheckpointStoreError
+import re
 import uuid
 import os
 
 router = APIRouter()
-engine = ContractAnalysisEngine()
+
+_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_TERMINAL_THREAD_STATUSES = frozenset(
+    {"APPROVED_BY_LEGAL", "REJECTED_BY_LEGAL", "WAIVED_BY_COUNSEL", "AUTO_COMPLETED", "FAILED"}
+)
+
+
+def _validate_thread_id(thread_id: Optional[str]) -> str:
+    if thread_id is None:
+        return str(uuid.uuid4())
+    if not _THREAD_ID_RE.match(thread_id):
+        raise HTTPException(status_code=400, detail="Invalid thread_id format")
+    return thread_id
+
+
+def get_analysis_engine(request: Request) -> ContractAnalysisEngine:
+    engine = getattr(request.app.state, "analysis_engine", None)
+    if engine is None:
+        raise CheckpointStoreError("Analysis engine checkpointer is unavailable")
+    return engine
+
+
+def _lookup_thread_record(thread_id: str) -> Optional[dict]:
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT contract_id, org_id, status FROM contract_analysis_threads WHERE thread_id = %s",
+            (thread_id,),
+        )
+        row = cursor.fetchone()
+        cursor.close()
+        if row:
+            return {"contract_id": str(row[0]), "org_id": str(row[1]), "status": row[2]}
+        return None
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            release_db_connection(conn)
+
+
+def _lock_and_fetch_thread_for_review(thread_id: str) -> Optional[dict]:
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT contract_id, org_id, status FROM contract_analysis_threads WHERE thread_id = %s FOR UPDATE",
+            (thread_id,),
+        )
+        row = cursor.fetchone()
+        conn.commit()
+        cursor.close()
+        if row:
+            return {"contract_id": str(row[0]), "org_id": str(row[1]), "status": row[2]}
+        return None
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            release_db_connection(conn)
 
 ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt"}
 MAX_UPLOAD_SIZE = 25 * 1024 * 1024  # 25 MB
@@ -159,33 +231,142 @@ async def remove_contract(contract_id: str = Depends(get_admin_contract_id)):
 async def start_graph_analysis(
     policy_id: int,
     thread_id: Optional[str] = None,
-    contract_id: str = Depends(get_accessible_contract_id)
+    contract_id: str = Depends(get_accessible_contract_id),
+    user: CurrentUser = Depends(get_current_user),
+    engine: ContractAnalysisEngine = Depends(get_analysis_engine),
 ):
-    session_id = thread_id or f"contract-{contract_id}-policy-{policy_id}-{uuid.uuid4().hex[:6]}"
-    return engine.start_review(contract_id=contract_id, policy_id=policy_id, thread_id=session_id)
+    session_id = _validate_thread_id(thread_id)
+    if thread_id is not None:
+        existing_record = _lookup_thread_record(session_id)
+        if existing_record and (
+            existing_record["contract_id"] != str(contract_id)
+            or existing_record["org_id"] != str(user.org_id)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Thread ID already belongs to another contract or organization",
+            )
+        existing_state = await engine.aget_state(session_id)
+        if existing_state:
+            st = existing_state.get("state", {})
+            if str(st.get("contract_id")) != str(contract_id) or (
+                st.get("org_id") and str(st.get("org_id")) != str(user.org_id)
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Thread ID already belongs to another contract or organization",
+                )
+
+    try:
+        return await engine.astart_review(
+            contract_id=contract_id,
+            policy_id=policy_id,
+            thread_id=session_id,
+            org_id=user.org_id,
+            initiated_by_user_id=user.id,
+        )
+    except (ContractNotFoundError, PolicyNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except CheckpointStoreError as exc:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": str(exc)},
+            headers={"Retry-After": "5"},
+        )
+
 
 @router.get("/graph/{thread_id}")
-async def get_graph_status(thread_id: str, user: CurrentUser = Depends(get_current_user)):
-    state = engine.get_state(thread_id)
+async def get_graph_status(
+    thread_id: str,
+    user: CurrentUser = Depends(get_current_user),
+    engine: ContractAnalysisEngine = Depends(get_analysis_engine),
+):
+    _validate_thread_id(thread_id)
+    record = _lookup_thread_record(thread_id)
+    state = await engine.aget_state(thread_id)
+
+    if not record and not state:
+        raise HTTPException(status_code=404, detail="Graph thread not found")
+
+    contract_id = (
+        record["contract_id"]
+        if record
+        else str(state["state"].get("contract_id", ""))
+    )
+    if not await check_contract_access(user, contract_id, required_level="view"):
+        raise HTTPException(status_code=403, detail="Access denied")
+
     if not state:
         raise HTTPException(status_code=404, detail="Graph thread not found")
     return state
+
 
 @router.post("/graph/{thread_id}/review")
 async def submit_graph_review(
     thread_id: str,
     review: HumanReviewRequest,
-    user: CurrentUser = Depends(get_current_user)
+    user: CurrentUser = Depends(get_current_user),
+    engine: ContractAnalysisEngine = Depends(get_analysis_engine),
 ):
+    _validate_thread_id(thread_id)
+    record = _lock_and_fetch_thread_for_review(thread_id)
+    if record:
+        if not await check_contract_access(user, record["contract_id"], required_level="view"):
+            raise HTTPException(status_code=403, detail="Access denied")
+        if record.get("status") in _TERMINAL_THREAD_STATUSES:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Thread '{thread_id}' is already finalized",
+            )
+    else:
+        existing_state = await engine.aget_state(thread_id)
+        if not existing_state:
+            raise HTTPException(status_code=404, detail=f"No active session for thread_id: {thread_id}")
+        contract_id = str(existing_state["state"].get("contract_id", ""))
+        if not await check_contract_access(user, contract_id, required_level="view"):
+            raise HTTPException(status_code=403, detail="Access denied")
+
     try:
-        return engine.submit_human_decision(thread_id, action=review.action, feedback=review.feedback)
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        return await engine.asubmit_human_decision(
+            thread_id, action=review.action, feedback=review.feedback
+        )
+    except ThreadAlreadyFinalizedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except (ThreadNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except CheckpointStoreError as exc:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": str(exc)},
+            headers={"Retry-After": "5"},
+        )
+
 
 @router.post("/{contract_id}/analyze/{policy_id}")
-async def analyze_contract(policy_id: int, contract_id: str = Depends(get_accessible_contract_id)):
-    session_id = f"sync-{contract_id}-{policy_id}-{uuid.uuid4().hex[:6]}"
-    return engine.start_review(contract_id=contract_id, policy_id=policy_id, thread_id=session_id)
+async def analyze_contract(
+    policy_id: int,
+    contract_id: str = Depends(get_accessible_contract_id),
+    user: CurrentUser = Depends(get_current_user),
+    engine: ContractAnalysisEngine = Depends(get_analysis_engine),
+):
+    session_id = str(uuid.uuid4())
+    try:
+        return await engine.astart_review(
+            contract_id=contract_id,
+            policy_id=policy_id,
+            thread_id=session_id,
+            org_id=user.org_id,
+            initiated_by_user_id=user.id,
+        )
+    except (ContractNotFoundError, PolicyNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except CheckpointStoreError as exc:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": str(exc)},
+            headers={"Retry-After": "5"},
+        )
+
 
 @router.get("/{contract_id}/export")
 async def export_contract_audit(
@@ -195,12 +376,22 @@ async def export_contract_audit(
 ):
     from src.backend.app.services.export import generate_audit_json_data, generate_audit_pdf_bytes
 
-    if format and format.lower() == "pdf":
-        pdf_bytes = await generate_audit_pdf_bytes(contract_id, policy_id)
-        filename = f"Docusage_Audit_{contract_id[:8]}.pdf"
-        return Response(
-            content=pdf_bytes,
-            media_type="application/pdf",
-            headers={"Content-Disposition": f"attachment; filename={filename}"}
-        )
-    return await generate_audit_json_data(contract_id, policy_id)
+    try:
+        if format and format.lower() == "pdf":
+            pdf_bytes = await generate_audit_pdf_bytes(contract_id, policy_id)
+            filename = f"Docusage_Audit_{contract_id[:8]}.pdf"
+            return Response(
+                content=pdf_bytes,
+                media_type="application/pdf",
+                headers={"Content-Disposition": f"attachment; filename={filename}"}
+            )
+        return await generate_audit_json_data(contract_id, policy_id)
+    except (ContractNotFoundError, PolicyNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        err_name = type(exc).__name__
+        if err_name in ("ContractNotFoundError", "PolicyNotFoundError"):
+            raise HTTPException(status_code=404, detail=str(exc))
+        if err_name == "AuditIncompleteError":
+            raise HTTPException(status_code=422, detail=str(exc))
+        raise

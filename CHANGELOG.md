@@ -9,6 +9,28 @@ and this project adheres to Semantic Versioning.
 
 ---
 
+## [Unreleased] - 2026-12-15 05:20:00 UTC+05:30
+
+### Added
+- **Phase 4A — Persistent Checkpointer, LangGraph Engine & Graph Routes**:
+  - Created `backend/src/backend/agents/checkpointer.py` with PostgreSQL-backed persistent checkpointer (`PostgresCheckpointSaver` / `AsyncPostgresSaver` support, `JsonPlusSerializer(pickle_fallback=False)`), `CheckpointStoreError`, and `CheckpointCorruptedError` (fail-closed, no `MemorySaver` fallback).
+  - Added `backend/tests/test_checkpointer_persistence.py` and expanded `backend/tests/test_analyzer_graph.py` (10/10 passing).
+
+### Changed
+- Removed `MemorySaver()` default from `create_contract_analysis_graph` and `ContractAnalysisEngine`; wired `app.state.analysis_engine` in `backend/src/backend/app/main.py` `lifespan` and `Depends(get_analysis_engine)` in `routes/contracts.py`.
+- Updated `ContractAnalysisState` (`org_id`, `initiated_by_user_id`, `error`, `errors`, `audit_mode`, `counsel_notes`, `compliance_score`), fixed `fetch_contract_metadata` to include `"contract_id"`, preserved prior waivers across refinement loops, fixed `iteration_count`/`max_iterations` off-by-one, persisted `last_result` JSONB to `contract_analysis_threads`, and deprecated broken `agents/retriever.py`.
+
+### Security
+- Enforced `check_contract_access`, `thread_id` regex validation, cross-tenant `thread_id` collision rejection (HTTP 409), `SELECT ... FOR UPDATE` row locking, `"human_review" in snapshot.next` guard (HTTP 409 on finalized threads), and HTTP 503 (`Retry-After: 5`) on checkpointer outages.
+
+### Fixed
+- **Phase 4B — Fail-Closed Audit Export & Telemetry Alignment**:
+  - Exported `ContractNotFoundError`, `PolicyNotFoundError`, and `AuditIncompleteError` in `services/export.py`; removed dummy contract/policy fabrication, required ingested clauses (`> 0`) and persisted audit results, included `MISSING_COVENANT`/`UNVERIFIED_COVENANT`/`AUDIT_ERROR` in `risk_score`, read persisted HITL decisions without re-running CRAG, and eliminated PDF+JSON metric double-counting.
+  - Protected `GET /metrics` in `routes/metrics.py` with authentication, removed private Prometheus internal hooks in `utils/metrics.py`, avoided root logger `basicConfig` mutation at import time in `utils/logging.py`, and aligned `utils/tracking.py` with `settings.mlflow_enabled`.
+  - Verified with 16/16 passing tests in `backend/tests/test_export.py` and `backend/tests/test_metrics_and_tracking.py`.
+
+---
+
 ## [Unreleased] - 2026-12-15 01:15:00 UTC+05:30
 
 ### Changed

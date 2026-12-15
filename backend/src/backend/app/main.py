@@ -1,10 +1,21 @@
 import os
 from contextlib import asynccontextmanager
 import redis
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
+from src.backend.agents.analyzer import (
+    ContractAnalysisEngine,
+    ContractNotFoundError,
+    PolicyNotFoundError,
+    ThreadAlreadyFinalizedError,
+)
+from src.backend.agents.checkpointer import (
+    CheckpointCorruptedError,
+    CheckpointStoreError,
+    create_postgres_checkpointer,
+)
 from src.backend.app.config import settings
 from src.backend.app.routes.contracts import router as contracts_router
 from src.backend.app.routes.metrics import router as metrics_router
@@ -45,10 +56,19 @@ def _check_redis() -> bool:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Starting Docusage API application...")
+    checkpointer = None
+    app.state.analysis_engine = None
     if os.getenv("DOCUSAGE_ENV") != "test":
         init_db_pool()
+        try:
+            checkpointer = create_postgres_checkpointer()
+            app.state.analysis_engine = ContractAnalysisEngine(checkpointer=checkpointer)
+        except CheckpointStoreError as exc:
+            logger.error("Failed to initialize persistent analysis checkpointer: %s", exc)
     yield
     logger.info("Shutting down Docusage API and releasing database connections...")
+    if checkpointer is not None and hasattr(checkpointer, "close"):
+        checkpointer.close()
     close_db_pool()
 
 app = FastAPI(
@@ -57,6 +77,47 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan
 )
+
+
+@app.exception_handler(CheckpointStoreError)
+async def checkpoint_store_error_handler(_request: Request, exc: CheckpointStoreError):
+    return JSONResponse(
+        status_code=503,
+        content={"detail": str(exc)},
+        headers={"Retry-After": "5"},
+    )
+
+
+@app.exception_handler(CheckpointCorruptedError)
+async def checkpoint_corrupted_error_handler(_request: Request, exc: CheckpointCorruptedError):
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Checkpoint data is corrupted"},
+    )
+
+
+@app.exception_handler(ThreadAlreadyFinalizedError)
+async def thread_already_finalized_handler(_request: Request, exc: ThreadAlreadyFinalizedError):
+    return JSONResponse(
+        status_code=409,
+        content={"detail": str(exc)},
+    )
+
+
+@app.exception_handler(ContractNotFoundError)
+async def contract_not_found_handler(_request: Request, exc: ContractNotFoundError):
+    return JSONResponse(
+        status_code=404,
+        content={"detail": str(exc)},
+    )
+
+
+@app.exception_handler(PolicyNotFoundError)
+async def policy_not_found_handler(_request: Request, exc: PolicyNotFoundError):
+    return JSONResponse(
+        status_code=404,
+        content={"detail": str(exc)},
+    )
 
 class PrometheusMetricsMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
