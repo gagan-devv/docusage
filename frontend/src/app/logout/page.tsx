@@ -1,20 +1,20 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect } from "react";
 import Link from "next/link";
-import { api } from "@/lib/api";
+import { useClerk } from "@clerk/nextjs";
+import { setActiveOrgId } from "@/lib/api";
 import { Logo } from "@/components/layout/Logo";
 import { ThemeToggle } from "@/components/theme/ThemeToggle";
 import { CheckCircle2, ArrowRight, ShieldCheck, LogIn } from "lucide-react";
 
 export default function LogoutPage() {
-  const [isLoggedOut, setIsLoggedOut] = useState(false);
+  const { signOut } = useClerk();
 
   useEffect(() => {
-    api.logout().finally(() => {
-      setIsLoggedOut(true);
-    });
-  }, []);
+    setActiveOrgId(null);
+    signOut().catch(() => {});
+  }, [signOut]);
 
   return (
     <div className="min-h-screen bg-canvas text-foreground flex flex-col justify-center items-center p-4 relative transition-colors duration-150">
@@ -48,9 +48,9 @@ export default function LogoutPage() {
               <span className="font-semibold">Security Confirmation</span>
             </div>
             <p className="text-foreground-muted pl-6">
-              • Access Token: Invalidated<br />
-              • Refresh Token Family: Revoked on Server<br />
-              • Enclave Session: Flushed
+              • Clerk Session: Terminated<br />
+              • Local Workspace Cache: Cleared<br />
+              • Bearer Credentials: Invalidated
             </p>
           </div>
 

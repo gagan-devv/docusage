@@ -1,6 +1,8 @@
 import type { Metadata, Viewport } from "next";
+import { ClerkProvider } from "@clerk/nextjs";
 import "./globals.css";
 import { ThemeProvider } from "@/components/theme/ThemeProvider";
+import { AuthTokenBridge } from "@/components/auth/AuthTokenBridge";
 
 export const metadata: Metadata = {
   title: "Docusage • Legal AI & Compliance Engine",
@@ -48,7 +50,10 @@ export default function RootLayout({
         />
       </head>
       <body className="bg-canvas text-foreground min-h-screen antialiased flex flex-col font-sans selection:bg-zinc-800 selection:text-white dark:selection:bg-zinc-200 dark:selection:text-zinc-900">
-        <ThemeProvider>{children}</ThemeProvider>
+        <ClerkProvider signInUrl="/login" signUpUrl="/signup">
+          <AuthTokenBridge />
+          <ThemeProvider>{children}</ThemeProvider>
+        </ClerkProvider>
       </body>
     </html>
   );

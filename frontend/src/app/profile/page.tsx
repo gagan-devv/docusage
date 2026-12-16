@@ -2,20 +2,18 @@
 
 import React, { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
+import { useClerk } from "@clerk/nextjs";
 import { Navbar } from "@/components/layout/Navbar";
-import { api } from "@/lib/api";
-import { UserProfile, UserSessionItem, UserPreferences } from "@/types";
+import { api, setActiveOrgId } from "@/lib/api";
+import { UserProfile, UserPreferences } from "@/types";
 import {
   User,
-  Shield,
   ShieldCheck,
   Building,
   Briefcase,
   Phone,
   Mail,
   Sliders,
-  Smartphone,
-  Laptop,
   Lock,
   LogOut,
   Save,
@@ -31,9 +29,10 @@ import {
 
 export default function ProfilePage() {
   const router = useRouter();
+  const { signOut } = useClerk();
   const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [sessions, setSessions] = useState<UserSessionItem[]>([]);
-  const [activeTab, setActiveTab] = useState<"general" | "seniority" | "preferences" | "security">("general");
+  const [activeTab, setActiveTab] = useState<"general" | "seniority" | "preferences">("general");
+  const [newOrgName, setNewOrgName] = useState("");
 
   // Form State
   const [name, setName] = useState("");
@@ -58,10 +57,7 @@ export default function ProfilePage() {
   const loadProfile = async () => {
     setIsLoading(true);
     try {
-      const [p, s] = await Promise.all([
-        api.getProfile(),
-        api.getSessions(),
-      ]);
+      const p = await api.getProfile();
 
       setProfile(p);
       setName(p.name || "");
@@ -74,11 +70,9 @@ export default function ProfilePage() {
       if (p.preferences) {
         setPreferences(p.preferences);
       }
-      setSessions(s || []);
     } catch (err: any) {
       setProfile(null);
-      setSessions([]);
-      setStatusMsg({ text: err?.message || "Failed to load profile and sessions.", type: "error" });
+      setStatusMsg({ text: err?.message || "Failed to load profile.", type: "error" });
     } finally {
       setIsLoading(false);
     }
@@ -125,29 +119,25 @@ export default function ProfilePage() {
     setJurisdictions(jurisdictions.filter((j) => j !== tag));
   };
 
-  const handleRevokeSession = async (sessionId: string) => {
+  const handleCreateOrg = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newOrgName.trim()) return;
     try {
-      await api.revokeSession(sessionId);
-      setSessions(sessions.filter((s) => s.id !== sessionId));
-      setStatusMsg({ text: "Device session revoked successfully.", type: "success" });
+      const res = await api.createOrg(newOrgName.trim());
+      setActiveOrgId(res.organization.org_id);
+      window.location.reload();
     } catch (err: any) {
-      setStatusMsg({ text: err?.message || "Failed to revoke device session.", type: "error" });
-    }
-  };
-
-  const handleRevokeAllSessions = async () => {
-    try {
-      await api.revokeAllSessions();
-      setSessions(sessions.filter((s) => s.is_current));
-      setStatusMsg({ text: "All other sessions have been terminated.", type: "success" });
-    } catch (err: any) {
-      setStatusMsg({ text: err?.message || "Failed to revoke other sessions.", type: "error" });
+      setStatusMsg({ text: err?.message || "Failed to create organization.", type: "error" });
     }
   };
 
   const handleLogout = async () => {
-    await api.logout();
-    router.push("/logout");
+    setActiveOrgId(null);
+    try {
+      await signOut({ redirectUrl: "/logout" });
+    } catch {
+      router.push("/logout");
+    }
   };
 
   const getInitials = (fullName: string) => {
@@ -169,15 +159,15 @@ export default function ProfilePage() {
             <div className="text-[11px] font-mono text-foreground-secondary flex items-center space-x-1.5">
               <span>Workspace</span>
               <span>/</span>
-              <span>Identity & Governance</span>
-              <span>/</span>
-              <span className="text-foreground font-medium">Legal Executive Profile</span>
+              <span>{profile?.is_personal_workspace ? "Account & Workspace" : "Identity & Governance"}</span>
             </div>
             <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-foreground">
-              Executive Profile & Clearance
+              {profile?.is_personal_workspace ? "Account & Workspace" : "Executive Profile & Clearance"}
             </h1>
             <p className="text-xs text-foreground-secondary">
-              Role-governed telemetry, enterprise access credentials, and personal audit preferences
+              {profile?.is_personal_workspace
+                ? "Manage your personal profile, workspace, and audit preferences"
+                : "Role-governed telemetry, enterprise access credentials, and personal audit preferences"}
             </p>
           </div>
 
@@ -242,39 +232,23 @@ export default function ProfilePage() {
                 </div>
 
                 {/* Role & Priority Chip */}
-                <div className="inline-flex items-center space-x-1.5 px-3 py-1 rounded-full bg-amber-500/10 border border-amber-500/20 text-amber-600 dark:text-amber-400 text-xs font-mono font-medium">
-                  <Award className="w-3.5 h-3.5" />
-                  <span>
-                    {profile?.role_name || "Partner"} [P{profile?.priority ?? 90}] • Authority
-                  </span>
-                </div>
+                {!profile?.is_personal_workspace && (
+                  <div className="inline-flex items-center space-x-1.5 px-3 py-1 rounded-full bg-amber-500/10 border border-amber-500/20 text-amber-600 dark:text-amber-400 text-xs font-mono font-medium">
+                    <Award className="w-3.5 h-3.5" />
+                    <span>
+                      {profile?.role_name || "Member"} [P{profile?.priority ?? 40}] • Authority
+                    </span>
+                  </div>
+                )}
               </div>
 
-              {/* Cryptographic Clearance Details */}
+              {/* Workspace Details */}
               <div className="space-y-2.5 pt-4 border-t border-border text-xs">
                 <div className="flex items-center justify-between text-foreground-secondary">
-                  <span>Security Clearance</span>
-                  <span className="font-mono text-emerald-600 dark:text-emerald-400 flex items-center space-x-1">
-                    <ShieldCheck className="w-3.5 h-3.5" />
-                    <span>SOC-2 Tier 1</span>
-                  </span>
-                </div>
-
-                <div className="flex items-center justify-between text-foreground-secondary">
-                  <span>AES Enclave Enforced</span>
-                  <span className="font-mono text-foreground">256-bit GCM</span>
-                </div>
-
-                <div className="flex items-center justify-between text-foreground-secondary">
-                  <span>Organization Tenant</span>
+                  <span>{profile?.is_personal_workspace ? "Workspace" : "Organization Tenant"}</span>
                   <span className="font-medium text-foreground truncate max-w-[140px]">
-                    {profile?.org_name || "Skadden Enclave"}
+                    {profile?.is_personal_workspace ? "Personal Workspace" : profile?.org_name || "Organization"}
                   </span>
-                </div>
-
-                <div className="flex items-center justify-between text-foreground-secondary">
-                  <span>Active Device Sessions</span>
-                  <span className="font-mono text-foreground">{sessions.length} Active</span>
                 </div>
               </div>
 
@@ -319,7 +293,7 @@ export default function ProfilePage() {
                 }`}
               >
                 <Award className="w-3.5 h-3.5" />
-                <span>Organization & Seniority</span>
+                <span>{profile?.is_personal_workspace ? "Workspace" : "Organization & Seniority"}</span>
               </button>
 
               <button
@@ -333,19 +307,6 @@ export default function ProfilePage() {
               >
                 <Sliders className="w-3.5 h-3.5" />
                 <span>Audit Preferences</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setActiveTab("security")}
-                className={`px-4 py-3 text-xs font-medium whitespace-nowrap border-b-2 transition-colors flex items-center space-x-1.5 ${
-                  activeTab === "security"
-                    ? "border-foreground text-foreground font-semibold bg-surface"
-                    : "border-transparent text-foreground-secondary hover:text-foreground"
-                }`}
-              >
-                <Shield className="w-3.5 h-3.5" />
-                <span>Security & Sessions</span>
               </button>
             </div>
 
@@ -480,8 +441,37 @@ export default function ProfilePage() {
                 </form>
               )}
 
-              {/* TAB 2: Organization & Seniority */}
+              {/* TAB 2: Workspace / Organization & Seniority */}
               {activeTab === "seniority" && (
+                profile?.is_personal_workspace ? (
+                  <div className="space-y-5">
+                    <div className="p-4 rounded-lg bg-surface-secondary border border-border space-y-2">
+                      <h4 className="text-xs font-semibold text-foreground">Personal Workspace</h4>
+                      <p className="text-xs text-foreground-secondary">
+                        Your contracts and policies are private to your personal workspace. Create an organization whenever you want to invite collaborators or configure team roles.
+                      </p>
+                    </div>
+                    <form onSubmit={handleCreateOrg} className="p-4 rounded-lg bg-surface-secondary border border-border space-y-3">
+                      <h4 className="text-xs font-semibold text-foreground">Create an Organization</h4>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="text"
+                          required
+                          value={newOrgName}
+                          onChange={(e) => setNewOrgName(e.target.value)}
+                          placeholder="Organization name..."
+                          className="flex-1 rounded-lg border border-border bg-surface px-3 py-2 text-xs text-foreground"
+                        />
+                        <button
+                          type="submit"
+                          className="px-4 py-2 rounded-lg bg-foreground text-canvas text-xs font-medium"
+                        >
+                          Create Organization
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                ) : (
                 <div className="space-y-5">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div className="p-4 rounded-lg bg-surface-secondary border border-border space-y-1">
@@ -559,6 +549,7 @@ export default function ProfilePage() {
                     </div>
                   </div>
                 </div>
+                )
               )}
 
               {/* TAB 3: Preferences */}
@@ -607,15 +598,17 @@ export default function ProfilePage() {
                         <span>Immediate email & webhook alert for high-risk indemnity/liability deviations</span>
                       </label>
 
-                      <label className="flex items-center space-x-2.5 cursor-pointer text-xs text-foreground">
-                        <input
-                          type="checkbox"
-                          checked={preferences.alert_delegation !== false}
-                          onChange={(e) => setPreferences({ ...preferences, alert_delegation: e.target.checked })}
-                          className="rounded border-border text-primary focus:ring-primary/20 w-4 h-4"
-                        />
-                        <span>Require dual-party partner confirmation for contract delegation grants</span>
-                      </label>
+                      {!profile?.is_personal_workspace && (
+                        <label className="flex items-center space-x-2.5 cursor-pointer text-xs text-foreground">
+                          <input
+                            type="checkbox"
+                            checked={preferences.alert_delegation !== false}
+                            onChange={(e) => setPreferences({ ...preferences, alert_delegation: e.target.checked })}
+                            className="rounded border-border text-primary focus:ring-primary/20 w-4 h-4"
+                          />
+                          <span>Require dual-party partner confirmation for contract delegation grants</span>
+                        </label>
+                      )}
 
                       <label className="flex items-center space-x-2.5 cursor-pointer text-xs text-foreground">
                         <input
@@ -639,85 +632,6 @@ export default function ProfilePage() {
                     </button>
                   </div>
                 </form>
-              )}
-
-              {/* TAB 4: Security & Sessions */}
-              {activeTab === "security" && (
-                <div className="space-y-5">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <h4 className="text-xs font-semibold text-foreground">Active Cryptographic Device Sessions</h4>
-                      <p className="text-[11px] text-foreground-secondary">
-                        Monitored via rotating refresh tokens (7-day TTL with single-use replay protection)
-                      </p>
-                    </div>
-                    {sessions.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={handleRevokeAllSessions}
-                        className="px-2.5 py-1 rounded bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 text-xs font-medium transition-colors"
-                      >
-                        Terminate Other Sessions
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="divide-y divide-border border border-border rounded-lg bg-surface overflow-hidden">
-                    {sessions.map((s) => (
-                      <div key={s.id} className="p-3.5 flex items-center justify-between text-xs hover:bg-surface-secondary/40 transition-colors">
-                        <div className="flex items-center space-x-3">
-                          <div className="p-2 rounded bg-surface-secondary border border-border text-foreground-secondary">
-                            {s.device_info.includes("iPad") || s.device_info.includes("Mobile") ? (
-                              <Smartphone className="w-4 h-4" />
-                            ) : (
-                              <Laptop className="w-4 h-4" />
-                            )}
-                          </div>
-                          <div>
-                            <div className="font-medium text-foreground flex items-center space-x-2">
-                              <span>{s.device_info}</span>
-                              {s.is_current && (
-                                <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-emerald-500/10 text-emerald-500 border border-emerald-500/20">
-                                  Current Device
-                                </span>
-                              )}
-                            </div>
-                            <div className="text-[11px] font-mono text-foreground-muted">
-                              IP: {s.ip_address} • Last Active: {s.last_active}
-                            </div>
-                          </div>
-                        </div>
-
-                        {!s.is_current && (
-                          <button
-                            type="button"
-                            onClick={() => handleRevokeSession(s.id)}
-                            className="px-2.5 py-1 rounded hover:bg-rose-500/10 text-foreground-secondary hover:text-rose-500 text-xs font-medium transition-colors"
-                          >
-                            Revoke
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-
-                  <div className="p-4 rounded-lg bg-rose-500/5 border border-rose-500/20 space-y-2">
-                    <div className="flex items-center space-x-2 text-rose-600 dark:text-rose-400 font-semibold text-xs">
-                      <Lock className="w-3.5 h-3.5" />
-                      <span>Security Danger Zone</span>
-                    </div>
-                    <p className="text-[11px] text-foreground-secondary">
-                      Immediately sign out of this device and flush cached credentials from local storage.
-                    </p>
-                    <button
-                      type="button"
-                      onClick={handleLogout}
-                      className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium transition-colors shadow-xs"
-                    >
-                      Sign Out of Docusage
-                    </button>
-                  </div>
-                </div>
               )}
             </div>
           </div>

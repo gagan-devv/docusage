@@ -18,3 +18,15 @@ vi.mock("next/navigation", () => ({
   usePathname: () => "/",
   useSearchParams: () => new URLSearchParams(),
 }));
+
+vi.mock("@clerk/nextjs", () => ({
+  ClerkProvider: ({ children }: { children: React.ReactNode }) => children,
+  SignIn: () => null,
+  SignUp: () => null,
+  useClerk: () => ({ signOut: vi.fn().mockResolvedValue(undefined) }),
+  useAuth: () => ({
+    getToken: vi.fn().mockResolvedValue("clerk-test-token"),
+    isLoaded: true,
+    isSignedIn: true,
+  }),
+}));

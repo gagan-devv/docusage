@@ -104,7 +104,7 @@ def _normalize_finding(raw: Any) -> Dict[str, Any]:
     }
 
 
-async def _build_audit_report_data(contract_id: str, policy_id: Optional[int] = 1) -> Dict[str, Any]:
+async def _build_audit_report_data(contract_id: str, policy_id: Optional[int] = 1, org_id: Optional[str] = None) -> Dict[str, Any]:
     """Assemble fail-closed audit report payload from persisted contract, policy, clauses, and HitL state."""
     policy_id = policy_id or 1
 
@@ -113,8 +113,8 @@ async def _build_audit_report_data(contract_id: str, policy_id: Optional[int] = 
     if not contract:
         raise ContractNotFoundError(f"Contract {contract_id} not found")
 
-    # 2. Fetch policy (fail closed)
-    policy = await get_policy(policy_id)
+    # 2. Fetch policy (fail closed, scoped to org_id when provided)
+    policy = await get_policy(policy_id, org_id=org_id)
     if not policy:
         raise PolicyNotFoundError(f"Policy {policy_id} not found")
 
@@ -203,8 +203,8 @@ async def _build_audit_report_data(contract_id: str, policy_id: Optional[int] = 
     }
 
 
-async def generate_audit_json_data(contract_id: str, policy_id: Optional[int] = 1) -> Dict[str, Any]:
-    data = await _build_audit_report_data(contract_id, policy_id)
+async def generate_audit_json_data(contract_id: str, policy_id: Optional[int] = 1, org_id: Optional[str] = None) -> Dict[str, Any]:
+    data = await _build_audit_report_data(contract_id, policy_id, org_id=org_id)
     try:
         audit_exports_total.labels(format="json").inc()
     except Exception:
@@ -212,8 +212,8 @@ async def generate_audit_json_data(contract_id: str, policy_id: Optional[int] = 
     return data
 
 
-async def generate_audit_pdf_bytes(contract_id: str, policy_id: Optional[int] = 1) -> bytes:
-    data = await _build_audit_report_data(contract_id, policy_id)
+async def generate_audit_pdf_bytes(contract_id: str, policy_id: Optional[int] = 1, org_id: Optional[str] = None) -> bytes:
+    data = await _build_audit_report_data(contract_id, policy_id, org_id=org_id)
     try:
         audit_exports_total.labels(format="pdf").inc()
     except Exception:

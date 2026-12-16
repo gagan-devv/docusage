@@ -422,20 +422,21 @@ async def analyze_contract(
 async def export_contract_audit(
     policy_id: Optional[int] = 1,
     format: Optional[str] = "json",
-    contract_id: str = Depends(get_accessible_contract_id)
+    contract_id: str = Depends(get_accessible_contract_id),
+    user: CurrentUser = Depends(get_current_user),
 ):
     from src.backend.app.services.export import generate_audit_json_data, generate_audit_pdf_bytes
 
     try:
         if format and format.lower() == "pdf":
-            pdf_bytes = await generate_audit_pdf_bytes(contract_id, policy_id)
+            pdf_bytes = await generate_audit_pdf_bytes(contract_id, policy_id, org_id=user.org_id)
             filename = f"Docusage_Audit_{contract_id[:8]}.pdf"
             return Response(
                 content=pdf_bytes,
                 media_type="application/pdf",
                 headers={"Content-Disposition": f"attachment; filename={filename}"}
             )
-        return await generate_audit_json_data(contract_id, policy_id)
+        return await generate_audit_json_data(contract_id, policy_id, org_id=user.org_id)
     except (ContractNotFoundError, PolicyNotFoundError) as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:

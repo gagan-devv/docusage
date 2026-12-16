@@ -62,12 +62,15 @@ class ContractAnalysisState(TypedDict):
     max_iterations: int
 
 
-def fetch_policy_rules(policy_id: int) -> List[Dict[str, Any]]:
+def fetch_policy_rules(policy_id: int, org_id: Optional[str] = None) -> List[Dict[str, Any]]:
     """Fetch policy rules from the database; fail closed with PolicyNotFoundError if missing."""
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT rules FROM policies WHERE id = %s", (policy_id,))
+        if org_id:
+            cursor.execute("SELECT rules FROM policies WHERE id = %s AND org_id = %s", (policy_id, str(org_id)))
+        else:
+            cursor.execute("SELECT rules FROM policies WHERE id = %s", (policy_id,))
         row = cursor.fetchone()
         cursor.close()
     finally:
@@ -183,7 +186,7 @@ def persist_thread_state(
 async def retriever_node(state: ContractAnalysisState) -> Dict[str, Any]:
     """Agent Node: Retrieves candidate chunks relevant to each policy rule."""
     contract_id = state["contract_id"]
-    rules = state.get("rules") or fetch_policy_rules(state["policy_id"])
+    rules = state.get("rules") or fetch_policy_rules(state["policy_id"], org_id=state.get("org_id"))
     # Validate contract exists early so ContractNotFoundError surfaces cleanly
     fetch_contract_metadata(contract_id)
 

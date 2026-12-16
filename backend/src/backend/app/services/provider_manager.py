@@ -150,6 +150,7 @@ async def save_provider_setting(
     selected_embedding: str,
     api_key: Optional[str] = None,
     ollama_base_url: Optional[str] = None,
+    org_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     if provider not in _ALLOWED_PROVIDER_IDS:
         raise ValueError(f"Unsupported provider: {provider}")
@@ -163,8 +164,11 @@ async def save_provider_setting(
         encrypted = encrypt_api_key(api_key) if (api_key is not None and not clear_key) else None
         target_ollama_url = ollama_base_url or get_ollama_base_url()
 
-        # Deactivate previous active settings
-        cursor.execute("UPDATE user_settings SET is_active = FALSE")
+        # Deactivate previous active settings for this workspace only
+        if org_id:
+            cursor.execute("UPDATE user_settings SET is_active = FALSE WHERE org_id = %s", (str(org_id),))
+        else:
+            cursor.execute("UPDATE user_settings SET is_active = FALSE WHERE org_id IS NULL")
 
         if api_key is None:
             on_conflict_key_sql = "COALESCE(EXCLUDED.encrypted_api_key, user_settings.encrypted_api_key)"
@@ -173,9 +177,9 @@ async def save_provider_setting(
 
         cursor.execute(
             f"""
-            INSERT INTO user_settings (provider, selected_llm, selected_embedding, encrypted_api_key, ollama_base_url, is_active, updated_at)
-            VALUES (%s, %s, %s, %s, %s, TRUE, NOW())
-            ON CONFLICT (provider) 
+            INSERT INTO user_settings (org_id, provider, selected_llm, selected_embedding, encrypted_api_key, ollama_base_url, is_active, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, TRUE, NOW())
+            ON CONFLICT (org_id, provider)
             DO UPDATE SET 
                 selected_llm = EXCLUDED.selected_llm,
                 selected_embedding = EXCLUDED.selected_embedding,
@@ -185,7 +189,7 @@ async def save_provider_setting(
                 updated_at = NOW()
             RETURNING id, provider, selected_llm, selected_embedding, encrypted_api_key, ollama_base_url, is_active, updated_at
             """,
-            (provider, selected_llm, selected_embedding, encrypted, target_ollama_url)
+            (str(org_id) if org_id else None, provider, selected_llm, selected_embedding, encrypted, target_ollama_url),
         )
         row = cursor.fetchone()
         conn.commit()
@@ -206,11 +210,19 @@ async def save_provider_setting(
     finally:
         release_db_connection(conn)
 
-async def get_active_setting() -> Dict[str, Any]:
+async def get_active_setting(org_id: Optional[str] = None) -> Dict[str, Any]:
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT id, provider, selected_llm, selected_embedding, encrypted_api_key, ollama_base_url, is_active, updated_at FROM user_settings WHERE is_active = TRUE LIMIT 1")
+        if org_id:
+            cursor.execute(
+                "SELECT id, provider, selected_llm, selected_embedding, encrypted_api_key, ollama_base_url, is_active, updated_at FROM user_settings WHERE org_id = %s AND is_active = TRUE LIMIT 1",
+                (str(org_id),),
+            )
+        else:
+            cursor.execute(
+                "SELECT id, provider, selected_llm, selected_embedding, encrypted_api_key, ollama_base_url, is_active, updated_at FROM user_settings WHERE is_active = TRUE LIMIT 1"
+            )
         row = cursor.fetchone()
         cursor.close()
 

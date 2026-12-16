@@ -3,6 +3,7 @@ CREATE EXTENSION IF NOT EXISTS vector;
 -- 1. Users & Authentication
 CREATE TABLE IF NOT EXISTS users (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    clerk_id VARCHAR(255) UNIQUE,
     email VARCHAR(255) NOT NULL UNIQUE,
     name VARCHAR(255) NOT NULL,
     title VARCHAR(255),
@@ -17,14 +18,19 @@ CREATE TABLE IF NOT EXISTS users (
     created_at TIMESTAMP DEFAULT NOW()
 );
 
+ALTER TABLE users ADD COLUMN IF NOT EXISTS clerk_id VARCHAR(255) UNIQUE;
+
 -- 2. Organizations & Multi-tenancy
 CREATE TABLE IF NOT EXISTS organizations (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     name VARCHAR(255) NOT NULL,
     slug VARCHAR(100) NOT NULL UNIQUE,
     owner_id UUID REFERENCES users(id),
+    is_personal BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMP DEFAULT NOW()
 );
+
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS is_personal BOOLEAN NOT NULL DEFAULT FALSE;
 
 -- 3. Dynamic Organization Roles with Priority Rankings (1-100)
 CREATE TABLE IF NOT EXISTS organization_roles (
@@ -81,27 +87,25 @@ CREATE TABLE IF NOT EXISTS contract_access_grants (
     UNIQUE(contract_id, user_id)
 );
 
--- 7. Refresh Tokens & Sessions (TTL: 7 Days)
-CREATE TABLE IF NOT EXISTS refresh_tokens (
+-- 7. Organization Invitations (Shareable Link & Email-Matched Pending Invites)
+CREATE TABLE IF NOT EXISTS organization_invitations (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id UUID REFERENCES users(id) ON DELETE CASCADE,
-    token_hash VARCHAR(255) NOT NULL UNIQUE,
-    family_id UUID NOT NULL,
+    org_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    email VARCHAR(255) NOT NULL,
+    role_id INT NOT NULL REFERENCES organization_roles(id) ON DELETE CASCADE,
+    custom_priority_override INT CHECK (custom_priority_override >= 1 AND custom_priority_override <= 100),
+    token_hash VARCHAR(64) NOT NULL UNIQUE,
+    invited_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'revoked')),
     expires_at TIMESTAMPTZ NOT NULL,
-    is_revoked BOOLEAN DEFAULT FALSE,
-    created_at TIMESTAMP DEFAULT NOW()
+    created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- 8. Email Verification & OTP Codes (TTL: 10 Minutes)
-CREATE TABLE IF NOT EXISTS auth_otp_codes (
-    id SERIAL PRIMARY KEY,
-    email VARCHAR(255) NOT NULL,
-    otp_hash VARCHAR(255) NOT NULL,
-    purpose VARCHAR(50) DEFAULT 'login',
-    expires_at TIMESTAMPTZ NOT NULL,
-    attempts INT DEFAULT 0,
-    created_at TIMESTAMP DEFAULT NOW()
-);
+CREATE INDEX IF NOT EXISTS idx_org_invitations_email ON organization_invitations(LOWER(email));
+CREATE INDEX IF NOT EXISTS idx_org_invitations_org_id ON organization_invitations(org_id);
+
+DROP TABLE IF EXISTS refresh_tokens CASCADE;
+DROP TABLE IF EXISTS auth_otp_codes CASCADE;
 
 -- 9. Parent Documents (Hierarchical Contract Sections for MultiVectorRetriever)
 CREATE TABLE IF NOT EXISTS parent_documents (
@@ -155,16 +159,18 @@ CREATE TABLE IF NOT EXISTS evals (
 CREATE TABLE IF NOT EXISTS user_settings (
     id SERIAL PRIMARY KEY,
     org_id UUID REFERENCES organizations(id) ON DELETE CASCADE,
-    provider VARCHAR(50) NOT NULL UNIQUE,
+    provider VARCHAR(50) NOT NULL,
     selected_llm VARCHAR(100) NOT NULL,
     selected_embedding VARCHAR(100) NOT NULL,
     encrypted_api_key TEXT,
     ollama_base_url VARCHAR(255) DEFAULT 'http://localhost:11434',
     is_active BOOLEAN DEFAULT TRUE,
-    updated_at TIMESTAMP DEFAULT NOW()
+    updated_at TIMESTAMP DEFAULT NOW(),
+    UNIQUE(org_id, provider)
 );
 
 ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS org_id UUID REFERENCES organizations(id) ON DELETE CASCADE;
+ALTER TABLE user_settings DROP CONSTRAINT IF EXISTS user_settings_provider_key;
 
 -- 11. Contract Analysis Threads (LangGraph / Policy Analysis State)
 CREATE TABLE IF NOT EXISTS contract_analysis_threads (
@@ -180,64 +186,6 @@ CREATE TABLE IF NOT EXISTS contract_analysis_threads (
 );
 
 CREATE INDEX IF NOT EXISTS idx_analysis_threads_contract ON contract_analysis_threads(contract_id);
-
--- Seed Default Organization and Roles
-DO $$
-DECLARE
-    v_admin_id UUID := '00000000-0000-0000-0000-000000000001'::uuid;
-    v_senior_id UUID := '00000000-0000-0000-0000-000000000002'::uuid;
-    v_assoc_id UUID := '00000000-0000-0000-0000-000000000003'::uuid;
-    v_junior_id UUID := '00000000-0000-0000-0000-000000000004'::uuid;
-    v_org_id UUID := '11111111-1111-1111-1111-111111111111'::uuid;
-    v_role_partner INT;
-    v_role_senior INT;
-    v_role_assoc INT;
-    v_role_junior INT;
-BEGIN
-    -- Seed Default Users
-    INSERT INTO users (id, email, name) VALUES
-        (v_admin_id, 'admin@docusage.ai', 'Eleanor Vance (Managing Partner)'),
-        (v_senior_id, 'senior@docusage.ai', 'Marcus Sterling (Senior Counsel)'),
-        (v_assoc_id, 'associate@docusage.ai', 'David Kim (Associate Attorney)'),
-        (v_junior_id, 'junior@docusage.ai', 'Clara Oswald (Junior Legal Analyst)')
-    ON CONFLICT (email) DO NOTHING;
-
-    -- Seed Default Organization
-    INSERT INTO organizations (id, name, slug, owner_id) VALUES
-        (v_org_id, 'Acme Global Legal', 'acme-legal', v_admin_id)
-    ON CONFLICT (slug) DO NOTHING;
-
-    -- Seed Roles with Hierarchical Priorities
-    INSERT INTO organization_roles (org_id, role_name, priority, description, is_admin) VALUES
-        (v_org_id, 'Partner', 90, 'Executive Partner with full organizational and document authority', TRUE)
-    ON CONFLICT (org_id, role_name) DO UPDATE SET priority = EXCLUDED.priority RETURNING id INTO v_role_partner;
-
-    INSERT INTO organization_roles (org_id, role_name, priority, description, is_admin) VALUES
-        (v_org_id, 'Senior Counsel', 70, 'Senior Counsel supervising agreements and department audits', FALSE)
-    ON CONFLICT (org_id, role_name) DO UPDATE SET priority = EXCLUDED.priority RETURNING id INTO v_role_senior;
-
-    INSERT INTO organization_roles (org_id, role_name, priority, description, is_admin) VALUES
-        (v_org_id, 'Associate', 40, 'Associate attorney handling bilateral review and negotiations', FALSE)
-    ON CONFLICT (org_id, role_name) DO UPDATE SET priority = EXCLUDED.priority RETURNING id INTO v_role_assoc;
-
-    INSERT INTO organization_roles (org_id, role_name, priority, description, is_admin) VALUES
-        (v_org_id, 'Junior Analyst', 20, 'Junior legal analyst assisting on clause indexing and extraction', FALSE)
-    ON CONFLICT (org_id, role_name) DO UPDATE SET priority = EXCLUDED.priority RETURNING id INTO v_role_junior;
-
-    -- Assign Memberships
-    IF v_role_partner IS NOT NULL THEN
-        INSERT INTO organization_members (org_id, user_id, role_id) VALUES (v_org_id, v_admin_id, v_role_partner) ON CONFLICT DO NOTHING;
-    END IF;
-    IF v_role_senior IS NOT NULL THEN
-        INSERT INTO organization_members (org_id, user_id, role_id) VALUES (v_org_id, v_senior_id, v_role_senior) ON CONFLICT DO NOTHING;
-    END IF;
-    IF v_role_assoc IS NOT NULL THEN
-        INSERT INTO organization_members (org_id, user_id, role_id) VALUES (v_org_id, v_assoc_id, v_role_assoc) ON CONFLICT DO NOTHING;
-    END IF;
-    IF v_role_junior IS NOT NULL THEN
-        INSERT INTO organization_members (org_id, user_id, role_id) VALUES (v_org_id, v_junior_id, v_role_junior) ON CONFLICT DO NOTHING;
-    END IF;
-END $$;
 
 -- Seed default enterprise policies if not present
 INSERT INTO policies (name, rules)

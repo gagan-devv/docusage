@@ -40,7 +40,7 @@ async def get_ollama_models(url: Optional[str] = None, admin: CurrentUser = Depe
 
 @router.get("/")
 async def read_active_settings(user: CurrentUser = Depends(get_current_user)):
-    return await get_active_setting()
+    return await get_active_setting(org_id=user.org_id)
 
 @router.post("/")
 async def update_settings(payload: ProviderSettingRequest, admin: CurrentUser = Depends(require_admin)):
@@ -53,6 +53,7 @@ async def update_settings(payload: ProviderSettingRequest, admin: CurrentUser = 
             selected_embedding=payload.selected_embedding,
             api_key=payload.api_key,
             ollama_base_url=payload.ollama_base_url,
+            org_id=admin.org_id,
         )
         return updated
     except ValueError as e:

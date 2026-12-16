@@ -12,7 +12,7 @@ from src.backend.app.services.rbac import (
     grant_contract_access,
     update_org_role,
 )
-from src.backend.app.utils.jwt import create_access_token
+from tests.clerk_helpers import configure_clerk_jwks_mock, mint_clerk_token
 from tests.fakes import FakeDBPool
 
 client = TestClient(app)
@@ -180,7 +180,7 @@ def _build_rbac_fake_pool() -> tuple[FakeDBPool, dict]:
 
     def handle_roles_and_members(sql: str, params: tuple):
         if "SELECT COALESCE(m.custom_priority_override, r.priority)" in sql:
-            uid = str(params[-1])
+            uid = str(params[0]) if "WHERE m.user_id = %s AND m.org_id = %s" in sql else str(params[-1])
             prio = _effective_priority(uid)
             return [(prio,)] if prio is not None else []
         if "SELECT 1 FROM organization_members WHERE org_id = %s AND user_id = %s" in sql:
@@ -243,46 +243,36 @@ def _build_rbac_fake_pool() -> tuple[FakeDBPool, dict]:
 
 @pytest.fixture
 def rbac_db(monkeypatch):
+    configure_clerk_jwks_mock(monkeypatch)
     pool, state = _build_rbac_fake_pool()
     monkeypatch.setattr(db_module, "connection_pool", pool)
     monkeypatch.setattr(db_module, "register_vector", lambda _conn: None)
+
+    async def _fake_resolve(clerk_id: str, email=None, name=None, active_org_id=None):
+        mapping = {
+            "clerk_admin": CurrentUser(id=ADMIN_USER_ID, email="admin@example.com", name="Admin", org_id=ORG_ID, role="Partner", priority=90, is_admin=True),
+            "clerk_senior": CurrentUser(id=SENIOR_USER_ID, email="senior@example.com", name="Senior", org_id=ORG_ID, role="Senior Counsel", priority=70, is_admin=False),
+            "clerk_junior": CurrentUser(id=JUNIOR_USER_ID, email="junior@example.com", name="Junior", org_id=ORG_ID, role="Junior Analyst", priority=20, is_admin=False),
+        }
+        return mapping[clerk_id]
+
+    monkeypatch.setattr("src.backend.app.routes.auth.resolve_or_provision_clerk_user", _fake_resolve)
     return pool, state
 
 
 @pytest.fixture
 def senior_token():
-    return create_access_token(
-        user_id=SENIOR_USER_ID,
-        email="senior@docusage.ai",
-        org_id=ORG_ID,
-        role="Senior Counsel",
-        priority=70,
-        is_admin=False,
-    )
+    return mint_clerk_token(sub="clerk_senior", email="senior@example.com")
 
 
 @pytest.fixture
 def junior_token():
-    return create_access_token(
-        user_id=JUNIOR_USER_ID,
-        email="junior@docusage.ai",
-        org_id=ORG_ID,
-        role="Junior Analyst",
-        priority=20,
-        is_admin=False,
-    )
+    return mint_clerk_token(sub="clerk_junior", email="junior@example.com")
 
 
 @pytest.fixture
 def admin_token():
-    return create_access_token(
-        user_id=ADMIN_USER_ID,
-        email="admin@docusage.ai",
-        org_id=ORG_ID,
-        role="Partner",
-        priority=90,
-        is_admin=True,
-    )
+    return mint_clerk_token(sub="clerk_admin", email="admin@example.com")
 
 
 @pytest.mark.anyio

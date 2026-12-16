@@ -153,14 +153,31 @@ export interface AuthUser {
   role: string;
   priority: number;
   is_admin: boolean;
+  is_personal_workspace?: boolean;
 }
 
-export interface AuthResponse {
-  access_token: string;
-  refresh_token: string;
-  token_type: string;
-  expires_in: number;
-  user: AuthUser;
+export interface WorkspaceSummary {
+  org_id: string;
+  name: string;
+  slug: string;
+  is_personal: boolean;
+  role_name: string;
+  priority: number;
+  is_admin: boolean;
+  joined_at?: string | null;
+}
+
+export interface OrgInvitation {
+  id: string;
+  org_id?: string;
+  org_name?: string;
+  email: string;
+  role_id?: number;
+  role_name: string;
+  status: string;
+  expires_at?: string | null;
+  created_at?: string | null;
+  invite_path?: string;
 }
 
 export interface OrgRole {
@@ -220,18 +237,9 @@ export interface UserProfile {
   role_name: string;
   priority: number;
   is_admin: boolean;
+  is_personal_workspace?: boolean;
   preferences: UserPreferences;
   created_at?: string;
-  active_sessions_count?: number;
-}
-
-export interface UserSessionItem {
-  id: string;
-  device_info: string;
-  ip_address: string;
-  last_active: string;
-  expires_at?: string;
-  is_current: boolean;
 }
 
 export interface ProfileUpdateRequest {

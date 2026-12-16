@@ -2,13 +2,19 @@
 
 import React, { useState, useEffect } from "react";
 import { Navbar } from "@/components/layout/Navbar";
-import { api } from "@/lib/api";
-import { OrgRole, OrgMember } from "@/types";
-import { ShieldAlert, Users, Sliders, CheckCircle2, AlertCircle, Save, ArrowDownUp, ShieldCheck } from "lucide-react";
+import { api, setActiveOrgId } from "@/lib/api";
+import { OrgRole, OrgMember, OrgInvitation } from "@/types";
+import { ShieldAlert, Users, Sliders, CheckCircle2, AlertCircle, Save, ArrowDownUp, Building2, MailPlus, Copy, Trash2 } from "lucide-react";
 
 export default function AdminRolesPage() {
   const [roles, setRoles] = useState<OrgRole[]>([]);
   const [members, setMembers] = useState<OrgMember[]>([]);
+  const [invitations, setInvitations] = useState<OrgInvitation[]>([]);
+  const [isPersonalWorkspace, setIsPersonalWorkspace] = useState(false);
+  const [newOrgName, setNewOrgName] = useState("");
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [inviteRoleId, setInviteRoleId] = useState<number>(0);
+  const [lastInviteLink, setLastInviteLink] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [statusMsg, setStatusMsg] = useState<{ text: string; type: "success" | "error" } | null>(null);
   const [editingRoleId, setEditingRoleId] = useState<number | null>(null);
@@ -17,12 +23,26 @@ export default function AdminRolesPage() {
   const loadData = async () => {
     setIsLoading(true);
     try {
-      const [rolesRes, membersRes] = await Promise.all([
+      const meRes = await api.getMe();
+      if (meRes.user?.is_personal_workspace) {
+        setIsPersonalWorkspace(true);
+        setIsLoading(false);
+        return;
+      }
+      setIsPersonalWorkspace(false);
+      const [rolesRes, membersRes, invitesRes] = await Promise.all([
         api.getOrgRoles(),
         api.getOrgMembers(),
+        typeof api.listInvitations === "function" ? api.listInvitations() : Promise.resolve({ invitations: [] }),
       ]);
-      setRoles(rolesRes.roles || []);
+      const loadedRoles = rolesRes.roles || [];
+      setRoles(loadedRoles);
+      if (loadedRoles.length > 0 && !inviteRoleId) {
+        const defaultRole = loadedRoles.find((r) => !r.is_admin) || loadedRoles[0];
+        setInviteRoleId(defaultRole.id);
+      }
       setMembers(membersRes.members || []);
+      setInvitations(invitesRes.invitations || []);
     } catch (err: any) {
       setStatusMsg({ text: err.message || "Failed to load roles and members", type: "error" });
     } finally {
@@ -33,6 +53,45 @@ export default function AdminRolesPage() {
   useEffect(() => {
     loadData();
   }, []);
+
+  const handleCreateOrg = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newOrgName.trim()) return;
+    try {
+      const res = await api.createOrg(newOrgName.trim());
+      setActiveOrgId(res.organization.org_id);
+      window.location.reload();
+    } catch (err: any) {
+      setStatusMsg({ text: err.message || "Failed to create organization", type: "error" });
+    }
+  };
+
+  const handleCreateInvite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inviteEmail.trim() || !inviteRoleId) return;
+    setLastInviteLink(null);
+    try {
+      const res = await api.createInvitation(inviteEmail.trim(), inviteRoleId);
+      const path = res.invitation.invite_path || "";
+      const fullLink = typeof window !== "undefined" && path ? `${window.location.origin}${path}` : path;
+      setLastInviteLink(fullLink);
+      setInviteEmail("");
+      setStatusMsg({ text: `Invitation created for ${res.invitation.email}`, type: "success" });
+      loadData();
+    } catch (err: any) {
+      setStatusMsg({ text: err.message || "Failed to create invitation", type: "error" });
+    }
+  };
+
+  const handleRevokeInvite = async (inviteId: string) => {
+    try {
+      await api.revokeInvitation(inviteId);
+      setStatusMsg({ text: "Invitation revoked.", type: "success" });
+      loadData();
+    } catch (err: any) {
+      setStatusMsg({ text: err.message || "Failed to revoke invitation", type: "error" });
+    }
+  };
 
   const handleUpdateRole = async (roleId: number) => {
     try {
@@ -90,6 +149,34 @@ export default function AdminRolesPage() {
           </div>
         )}
 
+        {isPersonalWorkspace ? (
+          <div className="p-6 rounded-xl border border-border bg-surface space-y-4 max-w-lg">
+            <div className="flex items-center space-x-2 text-sm font-semibold text-foreground">
+              <Building2 className="w-5 h-5 text-primary" />
+              <span>You are in your Personal Workspace</span>
+            </div>
+            <p className="text-xs text-foreground-secondary leading-relaxed">
+              Role hierarchies, seniority rankings, and team invitations are available when you create or join an organization.
+            </p>
+            <form onSubmit={handleCreateOrg} className="flex items-center gap-2">
+              <input
+                type="text"
+                required
+                value={newOrgName}
+                onChange={(e) => setNewOrgName(e.target.value)}
+                placeholder="Organization name..."
+                className="flex-1 rounded-lg border border-border bg-surface-secondary px-3 py-2 text-xs text-foreground"
+              />
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-lg bg-foreground text-canvas text-xs font-medium"
+              >
+                Create Organization
+              </button>
+            </form>
+          </div>
+        ) : (
+        <>
         {/* Seniority Ladder Overview Card */}
         <div className="p-4 rounded-xl border border-border bg-surface space-y-2.5 shadow-xs">
           <div className="flex items-center space-x-2 text-xs font-semibold text-foreground">
@@ -248,6 +335,87 @@ export default function AdminRolesPage() {
             </table>
           </div>
         </div>
+
+        {/* Invite Team Member */}
+        <div className="border border-border rounded-xl bg-surface overflow-hidden shadow-xs">
+          <div className="p-4 border-b border-border bg-surface-secondary flex items-center justify-between">
+            <div className="flex items-center space-x-2">
+              <MailPlus className="w-4 h-4 text-foreground-secondary" />
+              <h3 className="text-xs font-semibold text-foreground">Invite Member</h3>
+            </div>
+          </div>
+          <div className="p-4 space-y-4">
+            <form onSubmit={handleCreateInvite} className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="email"
+                required
+                value={inviteEmail}
+                onChange={(e) => setInviteEmail(e.target.value)}
+                placeholder="colleague@company.com"
+                className="flex-1 rounded-lg border border-border bg-surface-secondary px-3 py-2 text-xs text-foreground"
+              />
+              <select
+                value={inviteRoleId}
+                onChange={(e) => setInviteRoleId(Number(e.target.value))}
+                className="rounded-lg border border-border bg-surface-secondary px-3 py-2 text-xs text-foreground"
+              >
+                {roles.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.role_name} (P{r.priority})
+                  </option>
+                ))}
+              </select>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-lg bg-foreground text-canvas text-xs font-medium"
+              >
+                Generate Invite Link
+              </button>
+            </form>
+
+            {lastInviteLink && (
+              <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-between gap-2 text-xs">
+                <span className="font-mono truncate text-emerald-700 dark:text-emerald-300">{lastInviteLink}</span>
+                <button
+                  type="button"
+                  onClick={() => navigator.clipboard?.writeText(lastInviteLink)}
+                  className="inline-flex items-center space-x-1 px-2.5 py-1 rounded bg-surface border border-border text-xs shrink-0"
+                >
+                  <Copy className="w-3 h-3" />
+                  <span>Copy</span>
+                </button>
+              </div>
+            )}
+
+            {invitations.length > 0 && (
+              <div className="divide-y divide-border border border-border rounded-lg">
+                {invitations.map((inv) => (
+                  <div key={inv.id} className="p-3 flex items-center justify-between text-xs">
+                    <div>
+                      <span className="font-medium text-foreground">{inv.email}</span>
+                      <span className="ml-2 text-foreground-secondary font-mono">{inv.role_name}</span>
+                      <span className="ml-2 px-1.5 py-0.5 rounded bg-surface-secondary border border-border text-[10px] font-mono">
+                        {inv.status}
+                      </span>
+                    </div>
+                    {inv.status === "pending" && (
+                      <button
+                        type="button"
+                        onClick={() => handleRevokeInvite(inv.id)}
+                        className="inline-flex items-center space-x-1 text-rose-500 hover:underline text-xs"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>Revoke</span>
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+        </>
+        )}
       </main>
     </div>
   );

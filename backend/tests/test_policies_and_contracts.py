@@ -3,39 +3,45 @@ from fastapi.testclient import TestClient
 from unittest.mock import MagicMock, patch, AsyncMock
 from src.backend.app.main import app
 from src.backend.app.models.policies import PolicyCreate, PolicyResponse
-from src.backend.app.utils.jwt import create_access_token
+from src.backend.app.services.rbac import CurrentUser
+from tests.clerk_helpers import configure_clerk_jwks_mock, mint_clerk_token
 
 client = TestClient(app)
 
 
 @pytest.fixture(autouse=True)
 def _mock_auth_user_active_db(monkeypatch):
-    """Stub auth.get_db_connection so get_current_user active-user check runs offline."""
-    fake_cursor = MagicMock()
-    fake_cursor.fetchone.return_value = (True,)
-    fake_conn = MagicMock()
-    fake_conn.cursor.return_value = fake_cursor
-    monkeypatch.setattr("src.backend.app.routes.auth.get_db_connection", lambda: fake_conn)
-    monkeypatch.setattr("src.backend.app.routes.auth.release_db_connection", lambda conn: None)
+    """Stub Clerk JWKS and user resolution so route tests run offline."""
+    configure_clerk_jwks_mock(monkeypatch)
 
-ADMIN_TOKEN = create_access_token(
-    user_id="00000000-0000-0000-0000-000000000001",
-    email="admin@docusage.ai",
-    org_id="11111111-1111-1111-1111-111111111111",
-    role="Partner",
-    priority=100,
-    is_admin=True,
-)
+    async def _fake_resolve(clerk_id: str, email=None, name=None, active_org_id=None):
+        if clerk_id == "clerk_admin":
+            return CurrentUser(
+                id="00000000-0000-0000-0000-000000000001",
+                email="admin@example.com",
+                name="Admin User",
+                org_id="11111111-1111-1111-1111-111111111111",
+                role="Partner",
+                priority=100,
+                is_admin=True,
+            )
+        return CurrentUser(
+            id="00000000-0000-0000-0000-000000000002",
+            email="associate@example.com",
+            name="Associate User",
+            org_id="11111111-1111-1111-1111-111111111111",
+            role="Associate",
+            priority=30,
+            is_admin=False,
+        )
+
+    monkeypatch.setattr("src.backend.app.routes.auth.resolve_or_provision_clerk_user", _fake_resolve)
+
+
+ADMIN_TOKEN = mint_clerk_token(sub="clerk_admin", email="admin@example.com")
 ADMIN_HEADERS = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
 
-USER_TOKEN = create_access_token(
-    user_id="00000000-0000-0000-0000-000000000002",
-    email="associate@docusage.ai",
-    org_id="11111111-1111-1111-1111-111111111111",
-    role="Associate",
-    priority=30,
-    is_admin=False,
-)
+USER_TOKEN = mint_clerk_token(sub="clerk_user", email="associate@example.com")
 USER_HEADERS = {"Authorization": f"Bearer {USER_TOKEN}"}
 
 # ----------------------------------------------------------------------

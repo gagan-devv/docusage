@@ -1,87 +1,64 @@
-import { 
-  Contract, 
+import {
+  Contract,
   ContractClause,
-  Policy, 
-  PolicyRule, 
-  EvalItem, 
-  AnalysisSession, 
-  ModelProvider, 
-  UserSetting, 
+  Policy,
+  PolicyRule,
+  EvalItem,
+  AnalysisSession,
+  ModelProvider,
+  UserSetting,
   OllamaModelTag,
   AuthUser,
-  AuthResponse,
   OrgRole,
   OrgMember,
   AccessGrant,
   UserProfile,
-  UserSessionItem,
   ProfileUpdateRequest,
+  WorkspaceSummary,
+  OrgInvitation,
 } from "@/types";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+const ACTIVE_ORG_STORAGE_KEY = "docusage_active_org_id";
 
-function getAuthHeader(): Record<string, string> {
-  if (typeof window !== "undefined") {
-    const token = localStorage.getItem("docusage_token");
-    if (token) {
-      return { Authorization: `Bearer ${token}` };
+type TokenGetter = () => Promise<string | null>;
+let authTokenGetter: TokenGetter | null = null;
+
+export function setAuthTokenGetter(getter: TokenGetter | null): void {
+  authTokenGetter = getter;
+}
+
+export function getActiveOrgId(): string | null {
+  if (typeof window === "undefined") return null;
+  return localStorage.getItem(ACTIVE_ORG_STORAGE_KEY);
+}
+
+export function setActiveOrgId(orgId: string | null): void {
+  if (typeof window === "undefined") return;
+  if (orgId && orgId.trim()) {
+    localStorage.setItem(ACTIVE_ORG_STORAGE_KEY, orgId.trim());
+  } else {
+    localStorage.removeItem(ACTIVE_ORG_STORAGE_KEY);
+  }
+}
+
+async function getRequestHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {};
+  if (authTokenGetter) {
+    try {
+      const token = await authTokenGetter();
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+    } catch {
+      // Fail closed on backend when token cannot be acquired
     }
   }
-  return {};
-}
-
-let refreshPromise: Promise<string | null> | null = null;
-
-function clearAuthStorage(): void {
-  if (typeof window !== "undefined") {
-    localStorage.removeItem("docusage_token");
-    localStorage.removeItem("docusage_refresh_token");
-    localStorage.removeItem("docusage_user");
+  const activeOrgId = getActiveOrgId();
+  if (activeOrgId) {
+    headers["X-Org-Id"] = activeOrgId;
   }
-}
-
-async function tryRefreshAccessToken(): Promise<string | null> {
-  if (typeof window === "undefined") return null;
-  const refreshToken = localStorage.getItem("docusage_refresh_token");
-  if (!refreshToken) {
-    clearAuthStorage();
-    return null;
-  }
-
-  if (!refreshPromise) {
-    refreshPromise = (async () => {
-      try {
-        const res = await fetch(`${API_BASE}/auth/refresh`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ refresh_token: refreshToken }),
-        });
-        if (!res.ok) {
-          clearAuthStorage();
-          return null;
-        }
-        const data: AuthResponse = await res.json();
-        if (!data.access_token) {
-          clearAuthStorage();
-          return null;
-        }
-        localStorage.setItem("docusage_token", data.access_token);
-        if (data.refresh_token) {
-          localStorage.setItem("docusage_refresh_token", data.refresh_token);
-        }
-        if (data.user) {
-          localStorage.setItem("docusage_user", JSON.stringify(data.user));
-        }
-        return data.access_token;
-      } catch {
-        clearAuthStorage();
-        return null;
-      } finally {
-        refreshPromise = null;
-      }
-    })();
-  }
-  return refreshPromise;
+  return headers;
 }
 
 async function parseErrorDetail(response: Response): Promise<string> {
@@ -93,33 +70,17 @@ async function parseErrorDetail(response: Response): Promise<string> {
   return errorDetail;
 }
 
-async function fetchJson<T>(
-  path: string,
-  options?: RequestInit,
-  _retried = false
-): Promise<T> {
+async function fetchJson<T>(path: string, options?: RequestInit): Promise<T> {
   const url = `${API_BASE}${path}`;
+  const authHeaders = await getRequestHeaders();
   const response = await fetch(url, {
     ...options,
     headers: {
       "Content-Type": "application/json",
-      ...getAuthHeader(),
+      ...authHeaders,
       ...(options?.headers || {}),
     },
   });
-
-  if (
-    response.status === 401 &&
-    !_retried &&
-    !path.startsWith("/auth/refresh") &&
-    !path.startsWith("/auth/otp/") &&
-    !path.startsWith("/auth/logout")
-  ) {
-    const newToken = await tryRefreshAccessToken();
-    if (newToken) {
-      return fetchJson<T>(path, options, true);
-    }
-  }
 
   if (!response.ok) {
     const errorDetail = await parseErrorDetail(response);
@@ -138,44 +99,7 @@ export const api = {
     return fetchJson("/health");
   },
 
-  // Authentication
-  async requestOtp(email: string, purpose = "login"): Promise<{ message: string; dev_otp?: string }> {
-    return fetchJson("/auth/otp/request", {
-      method: "POST",
-      body: JSON.stringify({ email, purpose }),
-    });
-  },
-
-  async verifyOtp(
-    email: string,
-    code: string,
-    extra?: { name?: string; title?: string; department?: string }
-  ): Promise<AuthResponse> {
-    const res = await fetchJson<AuthResponse>("/auth/otp/verify", {
-      method: "POST",
-      body: JSON.stringify({ email, code, ...(extra || {}) }),
-    });
-    if (typeof window !== "undefined" && res.access_token) {
-      localStorage.setItem("docusage_token", res.access_token);
-      localStorage.setItem("docusage_refresh_token", res.refresh_token);
-      localStorage.setItem("docusage_user", JSON.stringify(res.user));
-    }
-    return res;
-  },
-
-  async refreshToken(refreshToken: string): Promise<AuthResponse> {
-    const res = await fetchJson<AuthResponse>("/auth/refresh", {
-      method: "POST",
-      body: JSON.stringify({ refresh_token: refreshToken }),
-    });
-    if (typeof window !== "undefined" && res.access_token) {
-      localStorage.setItem("docusage_token", res.access_token);
-      localStorage.setItem("docusage_refresh_token", res.refresh_token);
-      localStorage.setItem("docusage_user", JSON.stringify(res.user));
-    }
-    return res;
-  },
-
+  // Authentication & Profile
   async getMe(): Promise<{ user: AuthUser }> {
     return fetchJson("/auth/me");
   },
@@ -190,55 +114,58 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     });
-    if (typeof window !== "undefined" && res.profile) {
-      const currentUser = localStorage.getItem("docusage_user");
-      if (currentUser) {
-        try {
-          const parsed = JSON.parse(currentUser);
-          parsed.name = res.profile.name;
-          localStorage.setItem("docusage_user", JSON.stringify(parsed));
-        } catch {}
-      }
-    }
     return res.profile;
   },
 
-  async getSessions(): Promise<UserSessionItem[]> {
-    const res = await fetchJson<{ sessions: UserSessionItem[] }>("/auth/sessions");
-    return res.sessions || [];
+  // Workspaces & Organizations
+  async listOrgs(): Promise<{ workspaces: WorkspaceSummary[] }> {
+    return fetchJson("/orgs");
   },
 
-  async revokeSession(sessionId: string): Promise<void> {
-    await fetchJson("/auth/sessions/revoke", {
+  async createOrg(name: string, slug?: string): Promise<{ organization: WorkspaceSummary }> {
+    return fetchJson("/orgs", {
       method: "POST",
-      body: JSON.stringify({ session_id: sessionId }),
+      body: JSON.stringify({ name, slug }),
     });
   },
 
-  async revokeAllSessions(): Promise<void> {
-    await fetchJson("/auth/sessions/revoke-all", {
+  async listInvitations(): Promise<{ invitations: OrgInvitation[] }> {
+    return fetchJson("/admin/org/invitations");
+  },
+
+  async createInvitation(
+    email: string,
+    roleId: number,
+    customPriorityOverride?: number | null
+  ): Promise<{ invitation: OrgInvitation }> {
+    return fetchJson("/admin/org/invitations", {
       method: "POST",
+      body: JSON.stringify({
+        email,
+        role_id: roleId,
+        custom_priority_override: customPriorityOverride ?? null,
+      }),
     });
   },
 
-  async logout(): Promise<void> {
-    const refreshToken = typeof window !== "undefined" ? localStorage.getItem("docusage_refresh_token") : null;
-    try {
-      if (refreshToken) {
-        await fetchJson("/auth/logout", {
-          method: "POST",
-          body: JSON.stringify({ refresh_token: refreshToken }),
-        });
-      }
-    } catch {
-      // Graceful local cleanup if API is unreachable
-    } finally {
-      if (typeof window !== "undefined") {
-        localStorage.removeItem("docusage_token");
-        localStorage.removeItem("docusage_refresh_token");
-        localStorage.removeItem("docusage_user");
-      }
-    }
+  async revokeInvitation(inviteId: string): Promise<void> {
+    await fetchJson(`/admin/org/invitations/${inviteId}`, { method: "DELETE" });
+  },
+
+  async getPendingInvitations(): Promise<{ invitations: OrgInvitation[] }> {
+    return fetchJson("/invitations/pending");
+  },
+
+  async previewInvitation(token: string): Promise<{ invitation: OrgInvitation }> {
+    return fetchJson(`/invitations/${encodeURIComponent(token)}`);
+  },
+
+  async acceptInvitationByToken(token: string): Promise<{ org_id: string; org_name: string; role_name: string }> {
+    return fetchJson(`/invitations/${encodeURIComponent(token)}/accept`, { method: "POST" });
+  },
+
+  async acceptInvitationById(inviteId: string): Promise<{ org_id: string; org_name: string; role_name: string }> {
+    return fetchJson(`/invitations/id/${encodeURIComponent(inviteId)}/accept`, { method: "POST" });
   },
 
   // Contracts
@@ -257,11 +184,10 @@ export const api = {
   async uploadContract(file: File): Promise<Contract> {
     const formData = new FormData();
     formData.append("file", file);
+    const authHeaders = await getRequestHeaders();
     const response = await fetch(`${API_BASE}/contracts/upload`, {
       method: "POST",
-      headers: {
-        ...getAuthHeader(),
-      },
+      headers: authHeaders,
       body: formData,
     });
     if (!response.ok) {
@@ -407,8 +333,9 @@ export const api = {
 
   // Audit Export Methods
   async downloadExportPdf(contractId: string, policyId: number = 1): Promise<Blob> {
+    const authHeaders = await getRequestHeaders();
     const res = await fetch(`${API_BASE}/contracts/${contractId}/export?policy_id=${policyId}&format=pdf`, {
-      headers: getAuthHeader(),
+      headers: authHeaders,
     });
     if (!res.ok) {
       const detail = await parseErrorDetail(res);

@@ -17,17 +17,22 @@ class Settings(BaseSettings):
     mlflow_experiment_name: str = Field(default="docusage-contract-analysis", validation_alias="MLFLOW_EXPERIMENT_NAME")
     mlflow_enabled: bool = Field(default=True, validation_alias="MLFLOW_ENABLED")
     embedding_model_name: str = Field(default="sentence-transformers/all-mpnet-base-v2", validation_alias="EMBEDDING_MODEL_NAME")
-    resend_api_key: str = Field(default="", validation_alias="RESEND_API_KEY")
-    resend_from_email: str = Field(default="Docusage Security <onboarding@resend.dev>", validation_alias="RESEND_FROM_EMAIL")
     enable_multi_vector: bool = Field(default=True, validation_alias="ENABLE_MULTI_VECTOR")
     enable_reranker: bool = Field(default=False, validation_alias="ENABLE_RERANKER")
     typesafe_api_key: SecretStr = Field(default=SecretStr(""), validation_alias="TYPESAFE_API_KEY")
     typesafe_base_url: str = Field(default="https://api.typesafe.ai/v1", validation_alias="TYPESAFE_BASE_URL")
     enable_jev_grader: bool = Field(default=True, validation_alias="ENABLE_JEV_GRADER")
     docusage_env: str = Field(default="development", validation_alias="DOCUSAGE_ENV")
-    jwt_secret: SecretStr = Field(default=SecretStr(""), validation_alias="JWT_SECRET")
     secret_key: SecretStr = Field(default=SecretStr(""), validation_alias="SECRET_KEY")
-    enable_dev_otp: bool = Field(default=False, validation_alias="ENABLE_DEV_OTP")
+    clerk_issuer: str = Field(default="", validation_alias="CLERK_ISSUER")
+    clerk_jwks_url: str = Field(default="", validation_alias="CLERK_JWKS_URL")
+    clerk_authorized_parties: str = Field(
+        default="http://localhost:3000,http://127.0.0.1:3000",
+        validation_alias="CLERK_AUTHORIZED_PARTIES",
+    )
+    clerk_audience: str = Field(default="", validation_alias="CLERK_AUDIENCE")
+    clerk_jwks_cache_ttl_seconds: int = Field(default=3600, validation_alias="CLERK_JWKS_CACHE_TTL_SECONDS")
+    clerk_webhook_secret: SecretStr = Field(default=SecretStr(""), validation_alias="CLERK_WEBHOOK_SECRET")
     cors_origins: str = Field(
         default="http://localhost:3000,http://127.0.0.1:3000",
         validation_alias="CORS_ORIGINS",

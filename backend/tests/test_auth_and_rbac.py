@@ -1,492 +1,386 @@
 import asyncio
+import base64
 import hashlib
+import hmac
+import json
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
+import jwt as pyjwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from jwt import PyJWKClientError
 from pydantic import SecretStr
 
-from tests.fakes import FakeDBPool, FakePGConnection
+import src.backend.app.config as config_mod
+import src.backend.app.utils.jwt as jwt_mod
+from src.backend.app.main import app
+from src.backend.app.routes.auth import get_current_user, require_admin
 from src.backend.app.services.auth import (
     fetch_user_full_profile,
-    hash_secret,
-    list_user_sessions,
-    refresh_user_tokens,
-    request_email_otp,
-    revoke_single_session,
-    revoke_user_sessions,
+    handle_clerk_webhook,
+    resolve_or_provision_clerk_user,
     save_user_profile,
-    verify_email_otp,
-    verify_secret,
 )
-from src.backend.app.utils.jwt import (
-    ACCESS_TOKEN_EXPIRE_MINUTES,
-    REFRESH_TOKEN_EXPIRE_DAYS,
-    create_access_token,
-    create_refresh_token,
-    decode_token,
+from src.backend.app.services.orgs import (
+    accept_invitation_by_token,
+    create_org_invitation,
+    create_organization,
+    list_user_workspaces,
 )
+from src.backend.app.services.rbac import CurrentUser, check_contract_access
+from src.backend.app.utils.jwt import ClerkTokenError, verify_clerk_token
+from tests.clerk_helpers import TEST_CLERK_AZP, TEST_CLERK_ISSUER, configure_clerk_jwks_mock, mint_clerk_token
+from tests.fakes import FakeDBPool, FakePGConnection
 
 
 def _patch_fake_db(monkeypatch, conn: FakePGConnection) -> FakeDBPool:
-    """Wire FakeDBPool into both auth service and auth routes."""
     pool = FakeDBPool(conn)
     monkeypatch.setattr("src.backend.app.services.auth.get_db_connection", pool.getconn)
     monkeypatch.setattr("src.backend.app.services.auth.release_db_connection", pool.putconn)
+    monkeypatch.setattr("src.backend.app.services.orgs.get_db_connection", pool.getconn)
+    monkeypatch.setattr("src.backend.app.services.orgs.release_db_connection", pool.putconn)
     monkeypatch.setattr("src.backend.app.routes.auth.get_db_connection", pool.getconn, raising=False)
     monkeypatch.setattr("src.backend.app.routes.auth.release_db_connection", pool.putconn, raising=False)
     return pool
 
 
-def test_access_token_ttl_30_minutes():
-    user_id = "00000000-0000-0000-0000-000000000001"
-    token = create_access_token(
-        user_id=user_id,
-        email="test@docusage.ai",
-        org_id="11111111-1111-1111-1111-111111111111",
-        role="Partner",
-        priority=90,
-        is_admin=True,
+# ----------------------------------------------------------------------
+# 1. Fail-Closed Clerk RS256 JWKS Token Verification
+# ----------------------------------------------------------------------
+
+def test_clerk_token_verification_valid_and_fail_closed(monkeypatch):
+    configure_clerk_jwks_mock(monkeypatch)
+    token = mint_clerk_token(sub="user_2abc", email="alice@example.com")
+    payload = verify_clerk_token(token)
+    assert payload["sub"] == "user_2abc"
+    assert payload["iss"] == TEST_CLERK_ISSUER
+    assert payload["azp"] == TEST_CLERK_AZP
+
+    # Expired token -> fail closed
+    expired = mint_clerk_token(sub="user_2abc", expires_delta=timedelta(minutes=-5))
+    with pytest.raises(ClerkTokenError):
+        verify_clerk_token(expired)
+
+    # Wrong issuer -> fail closed
+    wrong_iss = mint_clerk_token(sub="user_2abc", issuer="https://evil.clerk.dev")
+    with pytest.raises(ClerkTokenError):
+        verify_clerk_token(wrong_iss)
+
+    # Wrong azp -> fail closed
+    wrong_azp = mint_clerk_token(sub="user_2abc", azp="https://evil-app.com")
+    with pytest.raises(ClerkTokenError):
+        verify_clerk_token(wrong_azp)
+
+    # Wrong signature key -> fail closed
+    other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    bad_sig = mint_clerk_token(sub="user_2abc", private_key=other_key)
+    with pytest.raises(ClerkTokenError):
+        verify_clerk_token(bad_sig)
+
+    # HS256 algorithm confusion -> fail closed
+    hs_token = pyjwt.encode(
+        {
+            "sub": "user_2abc",
+            "iss": TEST_CLERK_ISSUER,
+            "azp": TEST_CLERK_AZP,
+            "iat": int(time.time()),
+            "exp": int(time.time()) + 300,
+        },
+        "shared-secret",
+        algorithm="HS256",
     )
-    payload = decode_token(token)
-    assert payload is not None
-    assert payload["sub"] == user_id
-    assert payload["role"] == "Partner"
-    assert payload["priority"] == 90
-    assert payload["is_admin"] is True
-    assert payload["type"] == "access"
-
-    ttl = payload["exp"] - payload["iat"]
-    assert ttl == ACCESS_TOKEN_EXPIRE_MINUTES * 60
+    with pytest.raises(ClerkTokenError):
+        verify_clerk_token(hs_token)
 
 
-def test_refresh_token_ttl_7_days():
-    user_id = "00000000-0000-0000-0000-000000000002"
-    res = create_refresh_token(user_id=user_id)
-    token = res["token"]
-    payload = decode_token(token)
-    assert payload is not None
-    assert payload["sub"] == user_id
-    assert payload["type"] == "refresh"
-    assert "family_id" in payload
+def test_clerk_token_fails_closed_when_jwks_unreachable_or_unconfigured(monkeypatch):
+    # Unconfigured issuer -> fail closed
+    monkeypatch.setattr(config_mod.settings, "clerk_issuer", "")
+    monkeypatch.setattr(config_mod.settings, "clerk_jwks_url", "")
+    jwt_mod.reset_jwks_client_cache()
+    with pytest.raises(ClerkTokenError):
+        verify_clerk_token("any.token.here")
 
-    ttl = payload["exp"] - payload["iat"]
-    assert ttl == REFRESH_TOKEN_EXPIRE_DAYS * 86400
+    # Unreachable JWKS -> fail closed
+    monkeypatch.setattr(config_mod.settings, "clerk_issuer", TEST_CLERK_ISSUER)
+    monkeypatch.setattr(config_mod.settings, "clerk_jwks_url", f"{TEST_CLERK_ISSUER}/.well-known/jwks.json")
+
+    class _BrokenJWKClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get_signing_key_from_jwt(self, token: str):
+            raise PyJWKClientError("Connection refused")
+
+    monkeypatch.setattr(jwt_mod, "PyJWKClient", _BrokenJWKClient)
+    token = mint_clerk_token(sub="user_2abc")
+    with pytest.raises(ClerkTokenError):
+        verify_clerk_token(token)
 
 
-def test_secret_hashing_and_verification():
-    secret = "948215"
-    hashed = hash_secret(secret)
-    assert hashed != secret
-    assert verify_secret(secret, hashed) is True
-    assert verify_secret("000000", hashed) is False
+def test_unauthenticated_and_non_admin_rejection_in_auth_seam(monkeypatch):
+    configure_clerk_jwks_mock(monkeypatch)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(get_current_user(authorization=None, x_org_id=None))
+    assert exc.value.status_code == 401
 
-
-def test_unauthenticated_rejection_in_get_current_user(monkeypatch):
-    from fastapi import HTTPException
-    from src.backend.app.routes.auth import get_current_user, require_admin
-    from src.backend.app.services.rbac import CurrentUser
-
-    # None or missing header raises 401
-    with pytest.raises(HTTPException) as exc1:
-        asyncio.run(get_current_user(None))
-    assert exc1.value.status_code == 401
-
-    # Invalid token raises 401
     with pytest.raises(HTTPException) as exc2:
-        asyncio.run(get_current_user("Bearer invalid.jwt.token"))
+        asyncio.run(get_current_user(authorization="Bearer invalid.jwt.token", x_org_id=None))
     assert exc2.value.status_code == 401
 
-    # Inactive user in DB raises 403
-    user_id = "00000000-0000-0000-0000-000000000002"
-    token = create_access_token(
-        user_id=user_id,
-        email="inactive@docusage.ai",
-        org_id="11111111-1111-1111-1111-111111111111",
-        role="Associate",
-        priority=30,
-        is_admin=False,
-    )
-    conn = FakePGConnection()
-    conn.add_handler("FROM users WHERE id =", rows=[(False,)])
-    _patch_fake_db(monkeypatch, conn)
-
-    with pytest.raises(HTTPException) as exc_inactive:
-        asyncio.run(get_current_user(f"Bearer {token}"))
-    assert exc_inactive.value.status_code == 403
-
-    # Non-admin user rejected by require_admin
-    user = CurrentUser(
-        id=user_id,
-        email="associate@docusage.ai",
-        org_id="11111111-1111-1111-1111-111111111111",
-        role="Associate",
-        priority=30,
-        is_admin=False,
-    )
-    with pytest.raises(HTTPException) as exc3:
-        require_admin(user)
-    assert exc3.value.status_code == 403
-
-
-def test_production_secret_enforcement(monkeypatch):
-    import src.backend.app.utils.security as sec_mod
-    from src.backend.app.config import settings
-
-    monkeypatch.setattr(settings, "docusage_env", "production")
-    monkeypatch.setattr(settings, "secret_key", SecretStr(""))
-    monkeypatch.setattr(sec_mod, "_FERNET_INSTANCE", None)
-
-    with pytest.raises(RuntimeError, match="SECRET_KEY environment variable must be set in production mode"):
-        sec_mod.get_fernet_cipher()
-
-
-def test_send_otp_email_via_resend_mock(monkeypatch):
-    from src.backend.app.services.auth import send_otp_email
-    import resend
-
-    monkeypatch.setenv("RESEND_API_KEY", "re_test_key_12345678")
-    monkeypatch.setattr("src.backend.app.config.settings.resend_api_key", "re_test_key_12345678")
-
-    sent_calls = []
-
-    def mock_send(params):
-        sent_calls.append(params)
-        return {"id": "msg_resend_12345"}
-
-    monkeypatch.setattr(resend.Emails, "send", mock_send)
-
-    res = send_otp_email("partner@docusage.ai", "582914")
-    assert res["status"] == "delivered"
-    assert res["provider"] == "resend"
-    assert len(sent_calls) == 1
-    assert sent_calls[0]["to"] == ["partner@docusage.ai"]
-    assert "582914" in sent_calls[0]["subject"]
-    assert "582914" in sent_calls[0]["html"]
-
-
-def test_send_otp_email_fallback_when_unconfigured(monkeypatch):
-    from src.backend.app.services.auth import send_otp_email
-
-    monkeypatch.setenv("RESEND_API_KEY", "")
-    monkeypatch.setattr("src.backend.app.config.settings.resend_api_key", "")
-
-    res = send_otp_email("associate@docusage.ai", "123456")
-    assert res["status"] == "logged"
-    assert res["provider"] == "local"
-
-
-# ---------------------------------------------------------------------------
-# TDD Vertical Slice 1:
-# test_otp_request_rejects_invalid_email_fails_closed_on_email_error_and_hides_dev_otp_in_staging
-# ---------------------------------------------------------------------------
-@pytest.mark.anyio
-async def test_otp_request_rejects_invalid_email_fails_closed_on_email_error_and_hides_dev_otp_in_staging(
-    monkeypatch,
-):
-    from fastapi import FastAPI
-    from src.backend.app.config import settings
-    from src.backend.app.routes.auth import router as auth_router
-
-    app = FastAPI()
-    app.include_router(auth_router, prefix="/api/auth")
-    client = TestClient(app)
-
-    # 1. Invalid email rejected with 422 by EmailStr
-    resp_invalid = client.post("/api/auth/otp/request", json={"email": "not-an-email"})
-    assert resp_invalid.status_code == 422
-
-    # 2. In staging, dev_otp MUST be None and email failure MUST fail closed with 503
-    conn = FakePGConnection()
-    _patch_fake_db(monkeypatch, conn)
-    monkeypatch.setattr(settings, "docusage_env", "staging")
-    monkeypatch.setattr(settings, "enable_dev_otp", True)
-
-    # Simulate email provider error in staging -> HTTP 503
-    monkeypatch.setattr(
-        "src.backend.app.services.auth.send_otp_email",
-        lambda email, otp, purpose="login": {"status": "error", "provider": "resend", "error": "SMTP down"},
-    )
-    resp_fail = client.post("/api/auth/otp/request", json={"email": "counsel@docusage.ai"})
-    assert resp_fail.status_code == 503
-
-    # Simulate email delivery success in staging -> 200, dev_otp is hidden (None)
-    monkeypatch.setattr(
-        "src.backend.app.services.auth.send_otp_email",
-        lambda email, otp, purpose="login": {"status": "delivered", "provider": "resend", "id": "msg_1"},
-    )
-    resp_ok = client.post("/api/auth/otp/request", json={"email": "counsel@docusage.ai"})
-    assert resp_ok.status_code == 200
-    assert resp_ok.json()["dev_otp"] is None
-
-
-# ---------------------------------------------------------------------------
-# TDD Vertical Slice 2:
-# test_otp_verify_atomic_lockout_and_rejects_inactive_or_uninvited_users
-# ---------------------------------------------------------------------------
-@pytest.mark.anyio
-async def test_otp_verify_atomic_lockout_and_rejects_inactive_or_uninvited_users(monkeypatch):
-    conn = FakePGConnection()
-    _patch_fake_db(monkeypatch, conn)
-
-    otp_code = "654321"
-    otp_hash = hash_secret(otp_code)
-    future = datetime.now(timezone.utc) + timedelta(minutes=10)
-
-    # Case A: attempts >= 5 -> locked out, and FOR UPDATE was used
-    conn.add_handler(
-        "FROM auth_otp_codes",
-        rows=[(1, otp_hash, future, 5)],
-    )
-    with pytest.raises(ValueError, match="Maximum verification attempts exceeded"):
-        await verify_email_otp("user@docusage.ai", otp_code)
-    assert any("FOR UPDATE" in q.upper() for q in conn.for_update_queries)
-
-    # Case B: Valid OTP, but user does NOT exist in users table -> rejected (no auto-enroll!)
-    conn2 = FakePGConnection()
-    _patch_fake_db(monkeypatch, conn2)
-    conn2.add_handler("FROM auth_otp_codes", rows=[(2, otp_hash, future, 0)])
-    conn2.add_handler("FROM users WHERE email =", rows=[])
-
-    with pytest.raises(PermissionError):
-        await verify_email_otp("stranger@evil.com", otp_code)
-    # Ensure no INSERT INTO users or SELECT id FROM organizations LIMIT 1 happened
-    assert not any("insert into users" in sql.lower() for sql, _ in conn2.executed_queries)
-    assert not any("select id from organizations limit 1" in sql.lower() for sql, _ in conn2.executed_queries)
-
-    # Case C: Valid OTP, user exists but is_active = False -> rejected
-    conn3 = FakePGConnection()
-    _patch_fake_db(monkeypatch, conn3)
-    user_id = str(uuid.uuid4())
-    conn3.add_handler("FROM auth_otp_codes", rows=[(3, otp_hash, future, 0)])
-    conn3.add_handler("FROM users WHERE email =", rows=[(user_id, "inactive@docusage.ai", "Inactive", False)])
-
-    with pytest.raises(PermissionError, match="inactive"):
-        await verify_email_otp("inactive@docusage.ai", otp_code)
-
-    # Case D: Valid OTP, active user, but NO organization_members row -> rejected (no auto-enroll!)
-    conn4 = FakePGConnection()
-    _patch_fake_db(monkeypatch, conn4)
-    conn4.add_handler("FROM auth_otp_codes", rows=[(4, otp_hash, future, 0)])
-    conn4.add_handler("FROM users WHERE email =", rows=[(user_id, "orphan@docusage.ai", "Orphan", True)])
-    conn4.add_handler("FROM organization_members", rows=[])
-
-    with pytest.raises(PermissionError, match="organization"):
-        await verify_email_otp("orphan@docusage.ai", otp_code)
-
-
-# ---------------------------------------------------------------------------
-# TDD Vertical Slice 3:
-# test_refresh_rotation_replay_revokes_family_and_logout_checks_user_ownership
-# ---------------------------------------------------------------------------
-@pytest.mark.anyio
-async def test_refresh_rotation_replay_revokes_family_and_logout_checks_user_ownership(monkeypatch):
-    user_id = str(uuid.uuid4())
-    org_id = str(uuid.uuid4())
-    rt_info = create_refresh_token(user_id=user_id)
-    raw_refresh = rt_info["token"]
-    family_id = rt_info["family_id"]
-    token_hash = hashlib.sha256(raw_refresh.encode("utf-8")).hexdigest()
-    future = datetime.now(timezone.utc) + timedelta(days=7)
-
-    # 1. Refresh rotation uses FOR UPDATE & atomic UPDATE ... WHERE is_revoked = FALSE RETURNING
-    conn = FakePGConnection()
-    _patch_fake_db(monkeypatch, conn)
-
-    tokens_state = {
-        token_hash: {"id": 10, "is_revoked": False, "expires_at": future, "family_id": family_id, "user_id": user_id}
-    }
-
-    def select_rt(sql, params):
-        th = params[0]
-        rec = tokens_state.get(th)
-        if not rec:
-            return []
-        return [(rec["id"], rec["is_revoked"], rec["expires_at"])]
-
-    def update_rt_atomic(sql, params):
-        if "WHERE id = %s AND is_revoked = FALSE" in sql:
-            rid = params[0]
-            for rec in tokens_state.values():
-                if rec["id"] == rid and not rec["is_revoked"]:
-                    rec["is_revoked"] = True
-                    return [(rid,)]
-            return []
-        if "WHERE family_id = %s" in sql:
-            fid = params[0]
-            for rec in tokens_state.values():
-                if rec["family_id"] == fid:
-                    rec["is_revoked"] = True
-            return []
-        return []
-
-    def insert_rt(sql, params):
-        uid, th, fid, exp = params
-        tokens_state[th] = {"id": 11, "is_revoked": False, "expires_at": exp, "family_id": fid, "user_id": uid}
-        return []
-
-    conn.add_handler("FROM refresh_tokens WHERE token_hash =", handler=select_rt)
-    conn.add_handler("UPDATE refresh_tokens SET is_revoked = TRUE", handler=update_rt_atomic)
-    conn.add_handler("INSERT INTO refresh_tokens", handler=insert_rt)
-    conn.add_handler(
-        "FROM users u",
-        rows=[("counsel@docusage.ai", "Counsel", org_id, "Associate", 40, False, True)],
-    )
-
-    refreshed = await refresh_user_tokens(raw_refresh)
-    assert refreshed["refresh_token"] != raw_refresh
-    assert any("FOR UPDATE" in q.upper() for q in conn.for_update_queries)
-
-    # Replay of old refresh token revokes the entire family (including the newly issued one)
-    with pytest.raises(ValueError, match="expired or compromised"):
-        await refresh_user_tokens(raw_refresh)
-    assert all(rec["is_revoked"] for rec in tokens_state.values())
-
-    # 2. Logout with a foreign refresh token must NOT revoke all caller sessions
-    conn_logout = FakePGConnection()
-    _patch_fake_db(monkeypatch, conn_logout)
-    foreign_token = create_refresh_token(user_id=str(uuid.uuid4()))["token"]
-    conn_logout.add_handler("SELECT family_id FROM refresh_tokens WHERE token_hash = %s AND user_id = %s", rows=[])
-
-    await revoke_user_sessions(user_id, foreign_token)
-    # Verify no broad "UPDATE refresh_tokens SET is_revoked = TRUE WHERE user_id = %s" ran
-    assert not any(
-        "update refresh_tokens set is_revoked = true where user_id" in sql.lower()
-        for sql, _ in conn_logout.executed_queries
-    )
-
-    # Logout with caller's own refresh token scopes family revocation with AND user_id = %s
-    conn_logout2 = FakePGConnection()
-    _patch_fake_db(monkeypatch, conn_logout2)
-    conn_logout2.add_handler(
-        "SELECT family_id FROM refresh_tokens WHERE token_hash = %s AND user_id = %s",
-        rows=[(family_id,)],
-    )
-    await revoke_user_sessions(user_id, raw_refresh)
-    assert any(
-        "where family_id = %s and user_id = %s" in sql.lower()
-        for sql, _ in conn_logout2.executed_queries
-    )
-
-
-# ---------------------------------------------------------------------------
-# TDD Vertical Slice 4:
-# test_require_admin_checks_is_admin_flag_not_role_string
-# ---------------------------------------------------------------------------
-def test_require_admin_checks_is_admin_flag_not_role_string():
-    from fastapi import HTTPException
-    from src.backend.app.routes.auth import require_admin
-    from src.backend.app.services.rbac import CurrentUser
-
-    for role_name in ("Partner", "Admin", "Owner", "partner", "owner"):
-        non_admin = CurrentUser(
-            id="00000000-0000-0000-0000-000000000099",
-            email="partner_no_flag@docusage.ai",
-            org_id="11111111-1111-1111-1111-111111111111",
-            role=role_name,
-            priority=90,
-            is_admin=False,
-        )
-        with pytest.raises(HTTPException) as exc:
-            require_admin(non_admin)
-        assert exc.value.status_code == 403
-
-    real_admin = CurrentUser(
-        id="00000000-0000-0000-0000-000000000001",
-        email="admin@docusage.ai",
-        org_id="11111111-1111-1111-1111-111111111111",
-        role="Associate",
-        priority=40,
-        is_admin=True,
-    )
-    assert require_admin(real_admin) is real_admin
-
-
-# ---------------------------------------------------------------------------
-# Profile, Sessions & Route Error-Hygiene Tests (Offline)
-# ---------------------------------------------------------------------------
-@pytest.mark.anyio
-async def test_user_profile_and_session_management_offline(monkeypatch):
-    conn = FakePGConnection()
-    _patch_fake_db(monkeypatch, conn)
-
-    user_id = str(uuid.uuid4())
-    org_id = str(uuid.uuid4())
-    now = datetime.now(timezone.utc)
-
-    # Profile with NULL optional fields must NOT fabricate bar numbers or fake telemetry
-    conn.add_handler(
-        "FROM users u",
-        rows=[(
-            user_id,
-            "counsel@docusage.ai",
-            "Eleanor Vance",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            now,
-            org_id,
-            "Vance LLP",
-            "Partner",
-            90,
-            True,
-        )],
-    )
-    conn.add_handler("SELECT COUNT(*)", rows=[(0,)])
-
-    profile = await fetch_user_full_profile(user_id)
-    assert profile["jurisdictions"] == []
-    assert profile["phone"] == ""
-    assert profile["title"] == ""
-    assert profile["active_sessions_count"] == 0
-    assert not any("alter table" in sql.lower() for sql, _ in conn.executed_queries)
-
-    # Unsafe avatar_url rejected
-    with pytest.raises(ValueError, match="avatar_url"):
-        await save_user_profile(user_id, {"avatar_url": "javascript:alert(1)"})
-    with pytest.raises(ValueError, match="avatar_url"):
-        await save_user_profile(user_id, {"avatar_url": "data:text/html,<script>alert(1)</script>"})
-
-    # Safe avatar_url accepted
-    await save_user_profile(user_id, {"avatar_url": "https://cdn.docusage.ai/avatar.png"})
-
-    # list_user_sessions returns [] when no rows (no fabricated "current-session-0")
-    conn.add_handler("FROM refresh_tokens", rows=[])
-    assert await list_user_sessions(user_id) == []
-
-    # revoke_single_session rejects non-UUID session_id with ValueError
-    with pytest.raises(ValueError, match="session_id"):
-        await revoke_single_session(user_id, "current-session-0")
-
-
-def test_routes_do_not_leak_raw_exception_details_on_500(monkeypatch):
-    from fastapi import FastAPI
-    from src.backend.app.routes.auth import get_current_user, router as auth_router
-    from src.backend.app.services.rbac import CurrentUser
-
-    app = FastAPI()
-    app.include_router(auth_router, prefix="/api/auth")
-    app.dependency_overrides[get_current_user] = lambda: CurrentUser(
+    non_admin = CurrentUser(
         id=str(uuid.uuid4()),
-        email="user@docusage.ai",
+        email="solo@example.com",
+        name="Solo",
         org_id=str(uuid.uuid4()),
         role="Associate",
         priority=40,
         is_admin=False,
     )
+    with pytest.raises(HTTPException) as exc3:
+        require_admin(non_admin)
+    assert exc3.value.status_code == 403
+
+
+# ----------------------------------------------------------------------
+# 2. Idempotent JIT Provisioning & Personal Workspace
+# ----------------------------------------------------------------------
+
+def test_jit_provisioning_creates_personal_workspace_and_is_idempotent(monkeypatch):
+    state = {"users": {}, "orgs": {}, "roles": {}, "members": []}
+    conn = FakePGConnection()
+
+    def _select_user_by_clerk(_sql, params):
+        clerk_id = params[0]
+        for u in state["users"].values():
+            if u["clerk_id"] == clerk_id:
+                return [(u["id"], u["email"], u["name"], u["is_active"])]
+        return []
+
+    def _select_user_by_email(_sql, params):
+        email = params[0]
+        for u in state["users"].values():
+            if u["email"].lower() == email and u["clerk_id"] is None:
+                return [(u["id"], u["email"], u["name"], u["is_active"])]
+        return []
+
+    def _insert_user(_sql, params):
+        uid, clerk_id, email, name = params
+        if clerk_id not in [u["clerk_id"] for u in state["users"].values()]:
+            state["users"][uid] = {"id": uid, "clerk_id": clerk_id, "email": email, "name": name, "is_active": True}
+        return []
+
+    def _check_membership(_sql, params):
+        uid = params[0]
+        return [(1,)] if any(m["user_id"] == uid for m in state["members"]) else []
+
+    def _insert_org(_sql, params):
+        name, slug, owner_id = params
+        for oid, o in state["orgs"].items():
+            if o["slug"] == slug:
+                o["name"] = name
+                return [(oid,)]
+        oid = str(uuid.uuid4())
+        state["orgs"][oid] = {"id": oid, "name": name, "slug": slug, "owner_id": owner_id, "is_personal": True}
+        return [(oid,)]
+
+    def _insert_role(_sql, params):
+        org_id = params[0]
+        key = (org_id, "Owner")
+        if key not in state["roles"]:
+            state["roles"][key] = {"id": len(state["roles"]) + 1, "org_id": org_id, "role_name": "Owner", "priority": 100, "is_admin": True}
+        return [(state["roles"][key]["id"],)]
+
+    def _insert_member(_sql, params):
+        org_id, uid, role_id = params
+        if not any(m["org_id"] == org_id and m["user_id"] == uid for m in state["members"]):
+            state["members"].append({"org_id": org_id, "user_id": uid, "role_id": role_id})
+        return []
+
+    def _resolve_membership(_sql, params):
+        uid = params[0]
+        for m in state["members"]:
+            if m["user_id"] == uid:
+                o = state["orgs"][m["org_id"]]
+                r = next(rv for rv in state["roles"].values() if rv["id"] == m["role_id"])
+                return [(o["id"], r["role_name"], r["priority"], r["is_admin"], o["is_personal"])]
+        return []
+
+    conn.add_handler("FROM users WHERE clerk_id = %s", handler=_select_user_by_clerk)
+    conn.add_handler("FROM users WHERE LOWER(email) = %s", handler=_select_user_by_email)
+    conn.add_handler("INSERT INTO users", handler=_insert_user)
+    conn.add_handler("SELECT 1 FROM organization_members", handler=_check_membership)
+    conn.add_handler("INSERT INTO organizations", handler=_insert_org)
+    conn.add_handler("INSERT INTO organization_roles", handler=_insert_role)
+    conn.add_handler("INSERT INTO organization_members", handler=_insert_member)
+    conn.add_handler("INSERT INTO policies", rows=[])
+    conn.add_handler("FROM organization_members m", handler=_resolve_membership)
+    _patch_fake_db(monkeypatch, conn)
+
+    # First sign-in creates user + personal workspace + Owner role + membership
+    u1 = asyncio.run(resolve_or_provision_clerk_user("user_new_1", email="fresh@example.com", name="Fresh User"))
+    assert u1.email == "fresh@example.com"
+    assert u1.is_personal_workspace is True
+    assert u1.is_admin is True
+    assert u1.priority == 100
+    assert len(state["orgs"]) == 1
+    assert len(state["members"]) == 1
+
+    # Second sign-in reuses the exact same user & workspace (idempotent)
+    u2 = asyncio.run(resolve_or_provision_clerk_user("user_new_1", email="fresh@example.com", name="Fresh User"))
+    assert u2.id == u1.id
+    assert u2.org_id == u1.org_id
+    assert len(state["orgs"]) == 1
+    assert len(state["members"]) == 1
+
+
+def test_forged_or_foreign_x_org_id_fails_closed(monkeypatch):
+    uid = str(uuid.uuid4())
+    personal_org = str(uuid.uuid4())
+    foreign_org = str(uuid.uuid4())
+
+    conn = FakePGConnection()
+    conn.add_handler("FROM users WHERE clerk_id = %s", rows=[(uid, "alice@example.com", "Alice", True)])
+    conn.add_handler("SELECT 1 FROM organization_members", rows=[(1,)])
+    conn.add_handler("AND m.org_id = %s", rows=[])
+    _patch_fake_db(monkeypatch, conn)
+
+    with pytest.raises(PermissionError, match="not a member"):
+        asyncio.run(
+            resolve_or_provision_clerk_user(
+                "user_alice",
+                email="alice@example.com",
+                active_org_id=foreign_org,
+            )
+        )
+
+
+def test_clerk_webhook_user_deleted_soft_deactivates(monkeypatch):
+    secret_raw = base64.b64encode(b"test-webhook-secret-key-bytes-12").decode("utf-8")
+    monkeypatch.setattr(config_mod.settings, "clerk_webhook_secret", SecretStr(f"whsec_{secret_raw}"))
+
+    conn = FakePGConnection()
+    _patch_fake_db(monkeypatch, conn)
+
+    payload = json.dumps({"type": "user.deleted", "data": {"id": "user_del_1"}}).encode("utf-8")
+    ts = str(int(time.time()))
+    svix_id = "msg_123"
+    signed = f"{svix_id}.{ts}.{payload.decode('utf-8')}".encode("utf-8")
+    sig = base64.b64encode(hmac.new(base64.b64decode(secret_raw), signed, hashlib.sha256).digest()).decode("utf-8")
+
+    res = asyncio.run(
+        handle_clerk_webhook(
+            payload,
+            {"svix-id": svix_id, "svix-timestamp": ts, "svix-signature": f"v1,{sig}"},
+        )
+    )
+    assert res["status"] == "ok"
+    assert any("UPDATE users SET is_active = FALSE" in q[0] for q in conn.executed_queries)
+
+    # Invalid signature fails closed
+    with pytest.raises(PermissionError):
+        asyncio.run(
+            handle_clerk_webhook(
+                payload,
+                {"svix-id": svix_id, "svix-timestamp": ts, "svix-signature": "v1,bad"},
+            )
+        )
+
+
+# ----------------------------------------------------------------------
+# 3. Cross-Workspace Isolation (Stranger Cannot Reach Another Workspace's Contract)
+# ----------------------------------------------------------------------
+
+def test_stranger_cannot_access_contract_in_another_workspace(monkeypatch):
+    configure_clerk_jwks_mock(monkeypatch)
+    workspace_a = str(uuid.uuid4())
+    workspace_b = str(uuid.uuid4())
+    contract_in_b = str(uuid.uuid4())
+    stranger_id = str(uuid.uuid4())
+
+    async def _resolve_stranger(clerk_id: str, email=None, name=None, active_org_id=None):
+        return CurrentUser(
+            id=stranger_id,
+            email="stranger@example.com",
+            name="Stranger",
+            org_id=workspace_a,
+            role="Owner",
+            priority=100,
+            is_admin=True,
+            is_personal_workspace=True,
+        )
+
+    monkeypatch.setattr("src.backend.app.routes.auth.resolve_or_provision_clerk_user", _resolve_stranger)
+
+    conn = FakePGConnection()
+    conn.add_handler(
+        "SELECT id, org_id, created_by_user_id, access_scope FROM contracts WHERE id = %s",
+        rows=[(contract_in_b, workspace_b, str(uuid.uuid4()), "seniority")],
+    )
+    monkeypatch.setattr("src.backend.app.services.rbac.get_db_connection", lambda: conn)
+    monkeypatch.setattr("src.backend.app.services.rbac.release_db_connection", lambda c: None)
+
     client = TestClient(app)
+    token = mint_clerk_token(sub="clerk_stranger", email="stranger@example.com")
+    resp = client.get(
+        f"/contracts/{contract_in_b}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert resp.status_code == 403
 
-    async def boom(*args, **kwargs):
-        raise RuntimeError("psycopg2 internal secret dsn=postgres://admin:pw@db")
 
-    monkeypatch.setattr("src.backend.app.routes.auth.list_user_sessions", boom)
-    resp = client.get("/api/auth/sessions")
-    assert resp.status_code == 500
-    assert "psycopg2" not in resp.text
-    assert "postgres://" not in resp.text
+# ----------------------------------------------------------------------
+# 4. Profile & Legacy Endpoint Removal
+# ----------------------------------------------------------------------
+
+def test_legacy_otp_and_refresh_endpoints_are_removed(monkeypatch):
+    configure_clerk_jwks_mock(monkeypatch)
+    client = TestClient(app)
+    assert client.post("/auth/otp/request", json={"email": "a@b.com"}).status_code == 404
+    assert client.post("/auth/otp/verify", json={"email": "a@b.com", "code": "123456"}).status_code == 404
+    assert client.post("/auth/refresh", json={"refresh_token": "x"}).status_code == 404
+    assert client.get("/auth/sessions").status_code == 404
+
+
+def test_user_profile_fetch_and_update_offline(monkeypatch):
+    user_id = str(uuid.uuid4())
+    org_id = str(uuid.uuid4())
+    conn = FakePGConnection()
+    conn.add_handler(
+        "FROM users u",
+        rows=[
+            (
+                user_id,
+                "owner@example.com",
+                "Owner Name",
+                "Counsel",
+                "Legal",
+                "",
+                "",
+                ["US-NY"],
+                "UTC",
+                {"risk_tolerance": "strict"},
+                None,
+                datetime.now(timezone.utc),
+                org_id,
+                "Owner's Workspace",
+                "Owner",
+                100,
+                True,
+                True,
+            )
+        ],
+    )
+    _patch_fake_db(monkeypatch, conn)
+
+    profile = asyncio.run(fetch_user_full_profile(user_id, org_id=org_id))
+    assert profile["email"] == "owner@example.com"
+    assert profile["is_personal_workspace"] is True
+
+    updated = asyncio.run(save_user_profile(user_id, {"title": "General Counsel"}, org_id=org_id))
+    assert updated["id"] == user_id
+    assert any("UPDATE users SET title = %s WHERE id = %s" in q[0] for q in conn.executed_queries)

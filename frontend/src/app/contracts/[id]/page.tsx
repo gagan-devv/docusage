@@ -72,8 +72,14 @@ export default function ContractReviewPage() {
     }
   };
 
-  // Load policies
+  const [isPersonalWorkspace, setIsPersonalWorkspace] = useState(false);
+
+  // Load policies and workspace mode
   useEffect(() => {
+    api
+      .getMe()
+      .then((res) => setIsPersonalWorkspace(Boolean(res.user?.is_personal_workspace)))
+      .catch(() => {});
     api
       .getPolicies()
       .then((pols: Policy[]) => {
@@ -281,15 +287,17 @@ export default function ContractReviewPage() {
             </select>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setIsGrantModalOpen(true)}
-            className="flex items-center space-x-1 px-2.5 py-1 min-h-[30px] rounded-lg bg-surface-secondary hover:bg-surface-tertiary text-foreground border border-border transition-colors text-xs"
-            title="Delegate access"
-          >
-            <UserPlus className="w-3.5 h-3.5 text-amber-500" />
-            <span className="hidden sm:inline">Delegate</span>
-          </button>
+          {!isPersonalWorkspace && (
+            <button
+              type="button"
+              onClick={() => setIsGrantModalOpen(true)}
+              className="flex items-center space-x-1 px-2.5 py-1 min-h-[30px] rounded-lg bg-surface-secondary hover:bg-surface-tertiary text-foreground border border-border transition-colors text-xs"
+              title="Delegate access"
+            >
+              <UserPlus className="w-3.5 h-3.5 text-amber-500" />
+              <span className="hidden sm:inline">Delegate</span>
+            </button>
+          )}
 
           <button
             type="button"

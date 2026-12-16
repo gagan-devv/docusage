@@ -4,41 +4,45 @@ from unittest.mock import patch, AsyncMock
 from src.backend.app.main import app
 from src.backend.app.utils.security import encrypt_api_key, decrypt_api_key, mask_api_key
 
-from src.backend.app.utils.jwt import create_access_token
+from src.backend.app.services.rbac import CurrentUser
+from tests.clerk_helpers import configure_clerk_jwks_mock, mint_clerk_token
 from tests.fakes import FakePGConnection
 
 
 @pytest.fixture(autouse=True)
 def _mock_auth_active_user_db(monkeypatch):
-    def _auth_conn():
-        conn = FakePGConnection()
-        conn.add_handler("is_active", rows=[(True,)])
-        return conn
+    configure_clerk_jwks_mock(monkeypatch)
 
-    monkeypatch.setattr("src.backend.app.routes.auth.get_db_connection", _auth_conn)
-    monkeypatch.setattr("src.backend.app.routes.auth.release_db_connection", lambda c: None)
+    async def _fake_resolve(clerk_id: str, email=None, name=None, active_org_id=None):
+        if clerk_id == "clerk_admin":
+            return CurrentUser(
+                id="00000000-0000-0000-0000-000000000001",
+                email="admin@example.com",
+                name="Admin User",
+                org_id="11111111-1111-1111-1111-111111111111",
+                role="Partner",
+                priority=100,
+                is_admin=True,
+            )
+        return CurrentUser(
+            id="00000000-0000-0000-0000-000000000002",
+            email="associate@example.com",
+            name="Associate User",
+            org_id="11111111-1111-1111-1111-111111111111",
+            role="Associate",
+            priority=30,
+            is_admin=False,
+        )
+
+    monkeypatch.setattr("src.backend.app.routes.auth.resolve_or_provision_clerk_user", _fake_resolve)
 
 
 client = TestClient(app)
 
-ADMIN_TOKEN = create_access_token(
-    user_id="00000000-0000-0000-0000-000000000001",
-    email="admin@docusage.ai",
-    org_id="11111111-1111-1111-1111-111111111111",
-    role="Partner",
-    priority=100,
-    is_admin=True,
-)
+ADMIN_TOKEN = mint_clerk_token(sub="clerk_admin", email="admin@example.com")
 ADMIN_HEADERS = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
 
-USER_TOKEN = create_access_token(
-    user_id="00000000-0000-0000-0000-000000000002",
-    email="associate@docusage.ai",
-    org_id="11111111-1111-1111-1111-111111111111",
-    role="Associate",
-    priority=30,
-    is_admin=False,
-)
+USER_TOKEN = mint_clerk_token(sub="clerk_user", email="associate@example.com")
 USER_HEADERS = {"Authorization": f"Bearer {USER_TOKEN}"}
 
 def test_fernet_encryption_and_masking():
@@ -147,19 +151,18 @@ def test_secrets_loaded_from_settings_fail_closed_outside_dev(monkeypatch):
     import src.backend.app.utils.jwt as jwt_mod
     from pydantic import SecretStr
 
-    # 1. Fail closed outside development/test when secret_key or jwt_secret is missing
+    # 1. Fail closed outside development/test when secret_key is missing, and fail closed when clerk_issuer is missing
     for env_name in ("production", "staging"):
         monkeypatch.setattr(config_mod.settings, "docusage_env", env_name)
         monkeypatch.setattr(config_mod.settings, "secret_key", SecretStr(""))
-        monkeypatch.setattr(config_mod.settings, "jwt_secret", SecretStr(""))
+        monkeypatch.setattr(config_mod.settings, "clerk_issuer", "")
+        monkeypatch.setattr(config_mod.settings, "clerk_jwks_url", "")
         monkeypatch.setattr(sec_mod, "_FERNET_INSTANCE", None)
 
         with pytest.raises(RuntimeError):
             sec_mod.get_fernet_cipher()
-        with pytest.raises(RuntimeError):
-            jwt_mod.create_access_token(
-                user_id="u1", email="u@example.com", org_id="o1", role="Associate", priority=30
-            )
+        with pytest.raises(jwt_mod.ClerkTokenError):
+            jwt_mod.verify_clerk_token("some.jwt.token")
 
     # 2. HKDF preserves entropy beyond 32 bytes (two >32-byte secrets with identical 32-byte prefix produce distinct ciphers)
     prefix_32 = "a" * 32
@@ -302,7 +305,7 @@ async def test_save_provider_setting_validates_provider_and_allows_clearing_key(
 
     insert_sql, insert_params = executed_queries[1]
     assert "COALESCE" not in insert_sql
-    assert insert_params[3] is None
+    assert insert_params[4] is None
 
     # 3. POST /settings/ maps ValueError to 400 and never leaks raw str(e) on 500
     resp_invalid = client.post(

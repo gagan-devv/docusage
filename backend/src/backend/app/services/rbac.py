@@ -12,6 +12,7 @@ class CurrentUser(BaseModel):
     role: str
     priority: int
     is_admin: bool = False
+    is_personal_workspace: bool = False
 
 async def get_user_priority(org_id: str, user_id: str) -> int:
     conn = get_db_connection()
@@ -114,15 +115,15 @@ async def check_contract_access(user: CurrentUser, contract_id: str, required_le
             cursor.close()
             return False
 
-        # Evaluate Seniority: User Priority > Creator Priority (Superiors only)
+        # Evaluate Seniority: User Priority > Creator Priority (Superiors only, scoped to contract's org)
         cursor.execute(
             """
             SELECT COALESCE(m.custom_priority_override, r.priority)
             FROM organization_members m
             JOIN organization_roles r ON m.role_id = r.id
-            WHERE m.user_id = %s
+            WHERE m.user_id = %s AND m.org_id = %s
             """,
-            (creator_id,)
+            (creator_id, contract_org_id),
         )
         creator_row = cursor.fetchone()
         cursor.close()
