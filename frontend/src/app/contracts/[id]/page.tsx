@@ -28,6 +28,7 @@ export default function ContractReviewPage() {
   const [selectedPolicyId, setSelectedPolicyId] = useState<number | null>(null);
   const [policy, setPolicy] = useState<Policy | null>(null);
   const [graphState, setGraphState] = useState<GraphState | null>(null);
+  const [awaitingHumanDecision, setAwaitingHumanDecision] = useState<boolean>(false);
   const [threadId, setThreadId] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [selectedClauseId, setSelectedClauseId] = useState<string | null>(null);
@@ -149,6 +150,9 @@ export default function ContractReviewPage() {
         const existing = await api.getAnalysisState(activeThreadId);
         if (!cancelled) {
           setGraphState(existing.state);
+          setAwaitingHumanDecision(
+            Boolean(existing.awaiting_human_decision ?? existing.state?.awaiting_human_decision)
+          );
           setThreadId(existing.thread_id);
         }
         return;
@@ -160,6 +164,9 @@ export default function ContractReviewPage() {
         const res = await api.startAnalysis(contractId, selectedPolicyId, activeThreadId);
         if (!cancelled) {
           setGraphState(res.state);
+          setAwaitingHumanDecision(
+            Boolean(res.awaiting_human_decision ?? res.state?.awaiting_human_decision)
+          );
           setThreadId(res.thread_id);
           if (typeof window !== "undefined" && res.thread_id) {
             localStorage.setItem(storageKey, res.thread_id);
@@ -167,6 +174,7 @@ export default function ContractReviewPage() {
         }
       } catch (err: any) {
         if (!cancelled) {
+          setAwaitingHumanDecision(false);
           setNotice({
             msg: err?.message || "Failed to initialize AI compliance analysis.",
             type: "error",
@@ -197,6 +205,9 @@ export default function ContractReviewPage() {
     try {
       const res = await api.submitReview(threadId, action, feedback);
       setGraphState(res.state);
+      setAwaitingHumanDecision(
+        Boolean(res.awaiting_human_decision ?? res.state?.awaiting_human_decision)
+      );
 
       if (action === "approve") {
         setNotice({ msg: "Contract successfully approved and audit finalized.", type: "success" });
@@ -449,6 +460,7 @@ export default function ContractReviewPage() {
         onDecision={handleDecision}
         isSubmitting={isSubmitting}
         currentStatus={graphState?.status}
+        awaitingHumanDecision={awaitingHumanDecision}
       />
 
       <AccessGrantModal

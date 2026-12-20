@@ -7,12 +7,14 @@ interface DecisionDockProps {
   onDecision: (action: "approve" | "reject" | "revise", feedback?: string) => Promise<void>;
   isSubmitting?: boolean;
   currentStatus?: string;
+  awaitingHumanDecision?: boolean;
 }
 
 export const DecisionDock: React.FC<DecisionDockProps> = ({
   onDecision,
   isSubmitting = false,
   currentStatus,
+  awaitingHumanDecision = false,
 }) => {
   const [feedback, setFeedback] = useState("");
   const [lastAction, setLastAction] = useState<string | null>(null);
@@ -26,6 +28,7 @@ export const DecisionDock: React.FC<DecisionDockProps> = ({
   };
 
   const isResolved = currentStatus === "APPROVED_BY_LEGAL" || currentStatus === "REJECTED_BY_LEGAL";
+  const isDisabled = isSubmitting || isResolved || awaitingHumanDecision !== true;
 
   return (
     <div className="border-t border-border bg-surface p-3 sm:p-4 sticky bottom-0 z-20 shadow-2xl safe-pb transition-colors duration-150">
@@ -43,7 +46,7 @@ export const DecisionDock: React.FC<DecisionDockProps> = ({
             type="text"
             value={feedback}
             onChange={(e) => setFeedback(e.target.value)}
-            disabled={isSubmitting || isResolved}
+            disabled={isDisabled}
             placeholder="e.g. Waive uncapped liability or require mutual 1x contract cap..."
             className="flex-1 bg-surface-secondary border border-border rounded-xl px-3.5 py-2 text-xs text-foreground placeholder:text-foreground-muted focus:outline-none focus:border-border-highlight font-mono disabled:opacity-50 min-h-[38px] shadow-xs"
           />
@@ -54,7 +57,7 @@ export const DecisionDock: React.FC<DecisionDockProps> = ({
           <button
             type="button"
             onClick={() => handleAction("approve")}
-            disabled={isSubmitting || isResolved}
+            disabled={isDisabled}
             className="flex-1 md:flex-none flex items-center justify-center space-x-1.5 px-4 py-2 min-h-[38px] rounded-xl bg-foreground text-canvas font-medium text-xs transition-opacity hover:opacity-90 shadow-xs disabled:opacity-50"
           >
             {isSubmitting && lastAction === "approve" ? (
@@ -68,7 +71,7 @@ export const DecisionDock: React.FC<DecisionDockProps> = ({
           <button
             type="button"
             onClick={() => handleAction("revise")}
-            disabled={isSubmitting || isResolved}
+            disabled={isDisabled}
             className="flex-1 md:flex-none flex items-center justify-center space-x-1.5 px-3.5 py-2 min-h-[38px] rounded-xl bg-surface-secondary hover:bg-surface-hover text-foreground border border-border hover:border-border-highlight font-medium text-xs transition-colors disabled:opacity-50 shadow-xs"
           >
             {isSubmitting && lastAction === "revise" ? (
@@ -82,7 +85,7 @@ export const DecisionDock: React.FC<DecisionDockProps> = ({
           <button
             type="button"
             onClick={() => handleAction("reject")}
-            disabled={isSubmitting || isResolved}
+            disabled={isDisabled}
             className="flex-1 md:flex-none flex items-center justify-center space-x-1.5 px-3 py-2 min-h-[38px] rounded-xl bg-surface-secondary hover:bg-red-500/10 text-foreground-secondary hover:text-red-500 border border-border hover:border-red-500/30 font-medium text-xs transition-colors disabled:opacity-50 shadow-xs"
           >
             {isSubmitting && lastAction === "reject" ? (

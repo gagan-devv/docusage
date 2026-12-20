@@ -51,11 +51,14 @@ class ContractAnalysisState(TypedDict):
     crag_findings: List[Dict[str, Any]]
     citations: List[Dict[str, Any]]
     deviations: List[Dict[str, Any]]
-    risk_score: float
-    compliance_score: float
+    risk_score: Optional[float]
+    compliance_score: Optional[float]
     counsel_notes: Optional[str]
     status: str
     error: Optional[str]
+    failure_reason: Optional[str]
+    error_code: Optional[str]
+    awaiting_human_decision: bool
     errors: List[str]
     human_action: Optional[str]  # 'approve', 'reject', 'revise'
     human_feedback: Optional[str]
@@ -215,8 +218,13 @@ async def retriever_node(state: ContractAnalysisState) -> Dict[str, Any]:
                 "rules": rules,
                 "retrieved_clauses": retrieved_texts,
                 "candidate_chunks": candidate_chunks,
+                "risk_score": None,
+                "compliance_score": None,
                 "status": "FAILED",
                 "error": err_msg,
+                "failure_reason": err_msg,
+                "error_code": "RETRIEVAL_ERROR",
+                "awaiting_human_decision": False,
                 "errors": [*state.get("errors", []), err_msg],
             }
         candidate_chunks[r_name] = chunks
@@ -264,7 +272,16 @@ def _compute_risk_score(findings: List[CRAGFinding], rules: List[Dict[str, Any]]
 async def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
     """Agent Node: Audits chunks using CRAG or refines prior findings with counsel feedback."""
     if state.get("status") == "FAILED" or state.get("error"):
-        return {"status": "FAILED"}
+        err_msg = state.get("failure_reason") or state.get("error") or "Audit aborted due to prior failure"
+        return {
+            "risk_score": None,
+            "compliance_score": None,
+            "status": "FAILED",
+            "error": err_msg,
+            "failure_reason": err_msg,
+            "error_code": state.get("error_code") or "EXECUTION_ERROR",
+            "awaiting_human_decision": False,
+        }
 
     rules = state.get("rules", [])
     candidate_chunks = state.get("candidate_chunks", {})
@@ -292,8 +309,13 @@ async def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
                 err_msg = f"Refinement failed: {exc}"
                 logger.error(err_msg)
                 return {
+                    "risk_score": None,
+                    "compliance_score": None,
                     "status": "FAILED",
                     "error": err_msg,
+                    "failure_reason": err_msg,
+                    "error_code": "AUDIT_ERROR",
+                    "awaiting_human_decision": False,
                     "errors": [*state.get("errors", []), err_msg],
                     "human_action": None,
                     "human_feedback": None,
@@ -310,8 +332,29 @@ async def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
                 "crag_findings": [],
                 "citations": [],
                 "deviations": [],
+                "risk_score": None,
+                "compliance_score": None,
                 "status": "FAILED",
                 "error": err_msg,
+                "failure_reason": err_msg,
+                "error_code": "AUDIT_ERROR",
+                "awaiting_human_decision": False,
+                "errors": [*state.get("errors", []), err_msg],
+            }
+        if not findings:
+            err_msg = "CRAG audit pipeline produced no findings"
+            logger.error(err_msg)
+            return {
+                "crag_findings": [],
+                "citations": [],
+                "deviations": [],
+                "risk_score": None,
+                "compliance_score": None,
+                "status": "FAILED",
+                "error": err_msg,
+                "failure_reason": err_msg,
+                "error_code": "AUDIT_ERROR",
+                "awaiting_human_decision": False,
                 "errors": [*state.get("errors", []), err_msg],
             }
         risk_score = _compute_risk_score(findings, rules)
@@ -348,7 +391,8 @@ def should_require_human_review(state: ContractAnalysisState) -> str:
         d.get("risk") == "HIGH" and d.get("confidence_score", 0.0) >= 0.75
         for d in deviations
     )
-    if state.get("risk_score", 0.0) > 0.3 or has_high_risk_deviation:
+    risk_score = state.get("risk_score")
+    if (risk_score is not None and risk_score > 0.3) or has_high_risk_deviation:
         return "human_review"
     return "finalize"
 
@@ -379,11 +423,34 @@ def refinement_node(state: ContractAnalysisState) -> Dict[str, Any]:
 def finalizer_node(state: ContractAnalysisState) -> Dict[str, Any]:
     """Finalizer Node: Computes final status & logs compliance/audit metrics."""
     if state.get("status") == "FAILED" or state.get("error"):
-        return {"status": "FAILED"}
+        err_msg = state.get("failure_reason") or state.get("error") or "Execution failed"
+        return {
+            "status": "FAILED",
+            "risk_score": None,
+            "compliance_score": None,
+            "failure_reason": err_msg,
+            "error": err_msg,
+            "error_code": state.get("error_code") or "EXECUTION_ERROR",
+            "awaiting_human_decision": False,
+        }
 
-    compliance_score = float(1.0 - state.get("risk_score", 0.0))
-    human_action = state.get("human_action")
     findings = state.get("crag_findings", [])
+    if not findings:
+        err_msg = "Audit produced no findings"
+        return {
+            "status": "FAILED",
+            "risk_score": None,
+            "compliance_score": None,
+            "failure_reason": err_msg,
+            "error": err_msg,
+            "error_code": "AUDIT_ERROR",
+            "awaiting_human_decision": False,
+        }
+
+    raw_risk = state.get("risk_score")
+    risk_score = float(raw_risk if raw_risk is not None else 0.0)
+    compliance_score = float(1.0 - risk_score)
+    human_action = state.get("human_action")
 
     if human_action == "reject":
         final_status = "REJECTED_BY_LEGAL"
@@ -397,7 +464,7 @@ def finalizer_node(state: ContractAnalysisState) -> Dict[str, Any]:
         final_status = "AUTO_COMPLETED"
 
     persist_eval_metric(state["contract_id"], "compliance_score", compliance_score)
-    persist_eval_metric(state["contract_id"], "risk_score", state.get("risk_score", 0.0))
+    persist_eval_metric(state["contract_id"], "risk_score", risk_score)
 
     try:
         contract_evaluations_total.labels(status=final_status).inc()
@@ -409,7 +476,7 @@ def finalizer_node(state: ContractAnalysisState) -> Dict[str, Any]:
         policy_id=state.get("policy_id"),
         metrics={
             "compliance_score": compliance_score,
-            "risk_score": float(state.get("risk_score", 0.0)),
+            "risk_score": risk_score,
             "iteration_count": float(state.get("iteration_count", 1)),
         },
         params={
@@ -421,8 +488,9 @@ def finalizer_node(state: ContractAnalysisState) -> Dict[str, Any]:
 
     return {
         "status": final_status,
-        "risk_score": state.get("risk_score", 0.0),
+        "risk_score": risk_score,
         "compliance_score": compliance_score,
+        "awaiting_human_decision": False,
     }
 
 
@@ -479,11 +547,45 @@ class ContractAnalysisEngine:
 
     def _format_response(self, thread_id: str, snapshot: Any) -> Dict[str, Any]:
         next_nodes = list(snapshot.next) if snapshot and snapshot.next else []
+        raw_state = dict(snapshot.values) if snapshot and snapshot.values else {}
+        status = raw_state.get("status", "started")
+        error = raw_state.get("error")
+        failure_reason = raw_state.get("failure_reason") or error
+        error_code = raw_state.get("error_code")
+        crag_findings = raw_state.get("crag_findings") or []
+
+        if status == "FAILED" or error:
+            status = "FAILED"
+            if not error_code:
+                error_code = "EXECUTION_ERROR"
+            raw_state["status"] = "FAILED"
+            raw_state["risk_score"] = None
+            raw_state["compliance_score"] = None
+            raw_state["failure_reason"] = failure_reason
+            raw_state["error_code"] = error_code
+
+        awaiting_human_decision = (
+            ("human_review" in next_nodes)
+            and (status != "FAILED")
+            and (not failure_reason)
+            and (len(crag_findings) > 0)
+        )
+        raw_state["awaiting_human_decision"] = awaiting_human_decision
+        raw_state.setdefault("failure_reason", failure_reason)
+        raw_state.setdefault("error_code", error_code)
+        raw_state.setdefault("risk_score", None)
+        raw_state.setdefault("compliance_score", None)
+
+        top_status = "AWAITING_HUMAN_DECISION" if awaiting_human_decision else status
         return {
             "thread_id": thread_id,
-            "is_interrupted": "human_review" in next_nodes,
+            "status": top_status,
+            "is_interrupted": awaiting_human_decision,
+            "awaiting_human_decision": awaiting_human_decision,
+            "failure_reason": failure_reason,
+            "error_code": error_code,
             "next_step": next_nodes,
-            "state": snapshot.values,
+            "state": raw_state,
         }
 
     async def astart_review(
@@ -510,11 +612,14 @@ class ContractAnalysisEngine:
             "crag_findings": [],
             "citations": [],
             "deviations": [],
-            "risk_score": 0.0,
-            "compliance_score": 1.0,
+            "risk_score": None,
+            "compliance_score": None,
             "counsel_notes": None,
             "status": "started",
             "error": None,
+            "failure_reason": None,
+            "error_code": None,
+            "awaiting_human_decision": False,
             "errors": [],
             "human_action": None,
             "human_feedback": None,

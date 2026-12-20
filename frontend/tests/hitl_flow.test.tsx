@@ -88,6 +88,7 @@ describe("Human-in-the-Loop (HITL) Reviewer Flow", () => {
       <DecisionDock
         onDecision={onDecision}
         currentStatus="PAUSED_AT_HUMAN_REVIEW"
+        awaitingHumanDecision={true}
       />
     );
 
@@ -105,6 +106,7 @@ describe("Human-in-the-Loop (HITL) Reviewer Flow", () => {
       <DecisionDock
         onDecision={onDecision}
         currentStatus="PAUSED_AT_HUMAN_REVIEW"
+        awaitingHumanDecision={true}
       />
     );
 
@@ -125,6 +127,7 @@ describe("Human-in-the-Loop (HITL) Reviewer Flow", () => {
       <DecisionDock
         onDecision={onDecision}
         currentStatus="PAUSED_AT_HUMAN_REVIEW"
+        awaitingHumanDecision={true}
       />
     );
 

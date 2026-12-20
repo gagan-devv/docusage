@@ -63,11 +63,17 @@ def _safe_register_vector(conn: Any) -> None:
 
 
 def decode_pgvector(raw: Any) -> Optional[np.ndarray]:
-    """Decode a pgvector column value from ndarray, sequence, or '[...]' string."""
+    """Decode a pgvector column value from Vector, ndarray, sequence, bytes, or '[...]' string."""
     if raw is None:
         return None
     if isinstance(raw, np.ndarray):
         return raw.astype(np.float32, copy=False)
+    to_numpy = getattr(raw, "to_numpy", None)
+    if callable(to_numpy):
+        return np.asarray(to_numpy(), dtype=np.float32)
+    to_list = getattr(raw, "to_list", None)
+    if callable(to_list):
+        return np.asarray(to_list(), dtype=np.float32)
     if isinstance(raw, (list, tuple)):
         return np.asarray(raw, dtype=np.float32)
     if isinstance(raw, (bytes, bytearray, memoryview)):
