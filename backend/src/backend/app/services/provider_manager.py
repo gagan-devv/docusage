@@ -6,6 +6,7 @@ from urllib.parse import urlparse
 from src.backend.app.config import settings
 from src.backend.app.utils.db import get_db_connection, release_db_connection
 from src.backend.app.utils.security import encrypt_api_key, decrypt_api_key, mask_api_key
+from src.backend.app.services.rate_limiter import resolve_funding_mode
 
 SUPPORTED_PROVIDERS = [
     {
@@ -268,6 +269,7 @@ async def save_provider_setting(
             "selected_embedding": row[3],
             "api_key_masked": mask_api_key(decrypted),
             "has_api_key": has_key,
+            "funding_mode": resolve_funding_mode(provider=row[1], has_api_key=has_key).value,
             "ollama_base_url": row[5],
             "is_active": row[6],
             "updated_at": row[7].isoformat() if row[7] else None,
@@ -329,6 +331,7 @@ async def get_active_setting(org_id: Optional[str] = None) -> Dict[str, Any]:
                 "selected_embedding": "sentence-transformers/all-mpnet-base-v2",
                 "api_key_masked": "",
                 "has_api_key": False,
+                "funding_mode": resolve_funding_mode(provider="local", has_api_key=False).value,
                 "ollama_base_url": default_ollama_url,
                 "is_active": True,
                 "updated_at": None,
@@ -349,6 +352,7 @@ async def get_active_setting(org_id: Optional[str] = None) -> Dict[str, Any]:
             "selected_embedding": row[3],
             "api_key_masked": mask_api_key(decrypted),
             "has_api_key": has_key,
+            "funding_mode": resolve_funding_mode(provider=row[1], has_api_key=has_key).value,
             "ollama_base_url": row[5],
             "is_active": row[6],
             "updated_at": row[7].isoformat() if row[7] else None,

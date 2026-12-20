@@ -161,7 +161,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
               <Cpu className="w-4 h-4" />
             </div>
             <div>
-              <h3 className="text-sm font-semibold text-foreground">AI Model & Provider Configuration</h3>
+              <div className="flex items-center space-x-2">
+                <h3 className="text-sm font-semibold text-foreground">AI Model & Provider Configuration</h3>
+                {activeSetting?.funding_mode && (
+                  <span
+                    data-testid="funding-mode-badge"
+                    className={`font-mono text-[10px] font-semibold px-2 py-0.5 rounded border ${
+                      activeSetting.funding_mode === "platform"
+                        ? "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30"
+                        : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
+                    }`}
+                  >
+                    {activeSetting.funding_mode === "platform" ? "Platform-Funded" : "BYOK"}
+                  </span>
+                )}
+              </div>
               <p className="text-[11px] text-foreground-muted">Configure Cloud LLM providers, local Ollama models, and encrypted vault credentials</p>
             </div>
           </div>

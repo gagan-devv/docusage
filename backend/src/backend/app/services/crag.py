@@ -13,6 +13,7 @@ from src.backend.app.services.circuit_breaker import (
 )
 from src.backend.app.services.llm import ProviderNotConfiguredError, hf_service
 from src.backend.app.services.provider_manager import get_active_setting
+from src.backend.app.services.rate_limiter import RateLimitExceededError
 
 logger = logging.getLogger("docusage.crag")
 
@@ -257,6 +258,7 @@ async def grade_retrieval_quality(
     rule: Dict[str, Any],
     chunks: List[Dict[str, Any]],
     org_id: Optional[str] = None,
+    user_id: Optional[str] = None,
 ) -> CRAGEvaluationResult:
     """Evaluate retrieval quality for a specific policy rule across retrieved chunks."""
     rule_name = rule.get("name", "Policy Covenant")
@@ -298,6 +300,7 @@ Grade the retrieval quality of these chunks for this rule."""
             user_prompt=user_prompt,
             model=target_model,
             org_id=org_id,
+            user_id=user_id,
         )
         if not isinstance(raw_res, dict):
             raise CRAGGradingError("CRAG grader returned non-dict response")
@@ -341,11 +344,9 @@ Grade the retrieval quality of these chunks for this rule."""
             relevant_chunk_indices=final_indices,
             reasoning=str(raw_res.get("reasoning", "Graded by CRAG evaluator"))
         )
-    except (CRAGGradingError, ProviderNotConfiguredError, CircuitOpenError):
+    except (CRAGGradingError, ProviderNotConfiguredError, CircuitOpenError, RateLimitExceededError):
         raise
     except Exception as e:
-        if is_rate_limit_exceeded_error(e):
-            raise
         logger.error(f"CRAG grader failed closed for '{rule_name}': {e}")
         raise CRAGGradingError(f"CRAG grading failed for '{rule_name}': {e}") from e
 
@@ -483,6 +484,7 @@ async def audit_covenant_crag(
     eval_result: Optional[CRAGEvaluationResult] = None,
     contract_metadata: Optional[Dict[str, Any]] = None,
     org_id: Optional[str] = None,
+    user_id: Optional[str] = None,
 ) -> CRAGFinding:
     """Perform grounded CRAG audit of a policy covenant against filtered chunks."""
     rule_name = rule.get("name", "Policy Covenant")
@@ -524,6 +526,7 @@ Audit this covenant against the verified chunks."""
             user_prompt=user_prompt,
             model=target_model,
             org_id=org_id,
+            user_id=user_id,
         )
         if not isinstance(raw_res, dict):
             raise CRAGAuditError("Auditor returned non-dict response")
@@ -560,11 +563,9 @@ Audit this covenant against the verified chunks."""
             rationale=str(raw_res.get("rationale", f"Evaluated against {rule_name}")),
             suggested_redline=raw_res.get("suggested_redline")
         )
-    except (ProviderNotConfiguredError, CircuitOpenError):
+    except (ProviderNotConfiguredError, CircuitOpenError, RateLimitExceededError):
         raise
     except Exception as e:
-        if is_rate_limit_exceeded_error(e):
-            raise
         logger.error(f"CRAG auditor failed closed for '{rule_name}': {e}")
         return CRAGFinding(
             rule_name=rule_name,
@@ -583,6 +584,7 @@ async def execute_crag_audit_pipeline(
     contract_metadata: Optional[Dict[str, Any]] = None,
     concurrency_limit: int = 5,
     org_id: Optional[str] = None,
+    user_id: Optional[str] = None,
 ) -> List[CRAGFinding]:
     """Execute the full CRAG pipeline concurrently across all rules with concurrency bounding."""
     if not rules:
@@ -602,7 +604,9 @@ async def execute_crag_audit_pipeline(
                 raw_chunks_dicts = await multi_vector_retriever.retrieve_clauses(
                     query=r_query,
                     contract_id=contract_id,
-                    top_k=5
+                    top_k=5,
+                    org_id=org_id,
+                    user_id=user_id,
                 )
                 raw_chunks = [
                     {
@@ -616,7 +620,7 @@ async def execute_crag_audit_pipeline(
                 raw_chunks = candidate_chunks_by_rule.get(r_name, [])
             
             # Step 1: Retrieval Quality Grading
-            eval_res = await grade_retrieval_quality(rule, raw_chunks, org_id=org_id)
+            eval_res = await grade_retrieval_quality(rule, raw_chunks, org_id=org_id, user_id=user_id)
             
             # Step 2: Knowledge Strip-and-Recompose
             filtered_chunks = filter_and_recompose_chunks(raw_chunks, eval_res)
@@ -628,6 +632,7 @@ async def execute_crag_audit_pipeline(
                 eval_result=eval_res,
                 contract_metadata=contract_metadata,
                 org_id=org_id,
+                user_id=user_id,
             )
             return finding
 
@@ -721,11 +726,9 @@ async def classify_contract_type(
             "confidence": _clamp_score(res.get("confidence", 0.9), default=0.9),
             "summary": res.get("summary", "Document analyzed")
         }
-    except (PolicyClassificationError, ProviderNotConfiguredError, CircuitOpenError):
+    except (PolicyClassificationError, ProviderNotConfiguredError, CircuitOpenError, RateLimitExceededError):
         raise
     except Exception as e:
-        if is_rate_limit_exceeded_error(e):
-            raise
         logger.error(f"Policy classification failed: {e}")
         raise PolicyClassificationError(f"Policy classification failed: {e}") from e
 
@@ -735,6 +738,7 @@ async def refine_findings_with_feedback(
     current_findings: List[CRAGFinding],
     contract_name: str,
     org_id: Optional[str] = None,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Refine findings using LLM synthesis based on counsel revision feedback."""
     findings_json = json.dumps([f.model_dump() for f in current_findings], indent=2)
@@ -751,6 +755,7 @@ async def refine_findings_with_feedback(
             user_prompt=user_prompt,
             model=target_model,
             org_id=org_id,
+            user_id=user_id,
         )
         if not isinstance(res, dict):
             raise RefinementError("Refinement LLM returned non-dict response")
@@ -799,11 +804,9 @@ async def refine_findings_with_feedback(
             "risk_score": recalc_risk,
             "counsel_notes": res.get("counsel_notes", "Feedback applied.")
         }
-    except (RefinementError, ProviderNotConfiguredError, CircuitOpenError):
+    except (RefinementError, ProviderNotConfiguredError, CircuitOpenError, RateLimitExceededError):
         raise
     except Exception as e:
-        if is_rate_limit_exceeded_error(e):
-            raise
         logger.error(f"Refinement failed: {e}")
         raise RefinementError(f"Findings refinement failed: {e}") from e
 

@@ -215,21 +215,35 @@ export default function SettingsPage() {
               <Cpu className="w-4 h-4 text-emerald-500" />
               <h2 className="text-sm font-semibold text-foreground">AI Model Provider Setup</h2>
             </div>
-            {activeSetting && (
-              <div data-testid="active-provider-readiness" className="flex items-center space-x-2 text-xs">
-                <span className="text-foreground-secondary">Active:</span>
-                <span className="font-semibold text-foreground">{activeProviderName}</span>
+            <div className="flex flex-wrap items-center gap-2">
+              {activeSetting && (
+                <div data-testid="active-provider-readiness" className="flex items-center space-x-2 text-xs">
+                  <span className="text-foreground-secondary">Active:</span>
+                  <span className="font-semibold text-foreground">{activeProviderName}</span>
+                  <span
+                    className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-mono border ${
+                      isProviderReady
+                        ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
+                        : "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40"
+                    }`}
+                  >
+                    {providerStatusLabel}
+                  </span>
+                </div>
+              )}
+              {activeSetting?.funding_mode && (
                 <span
-                  className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-mono border ${
-                    isProviderReady
-                      ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
-                      : "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40"
+                  data-testid="funding-mode-badge"
+                  className={`font-mono text-[10px] font-semibold px-2 py-0.5 rounded border ${
+                    activeSetting.funding_mode === "platform"
+                      ? "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30"
+                      : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
                   }`}
                 >
-                  {providerStatusLabel}
+                  {activeSetting.funding_mode === "platform" ? "Platform-Funded" : "BYOK"}
                 </span>
-              </div>
-            )}
+              )}
+            </div>
           </div>
 
           {activeSetting && activeSetting.status_reason && (

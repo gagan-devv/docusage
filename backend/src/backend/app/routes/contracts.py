@@ -18,7 +18,7 @@ from src.backend.app.routes.auth import (
 )
 from src.backend.app.services.rbac import CurrentUser, check_contract_access
 from src.backend.app.utils.db import get_db_connection, release_db_connection
-from typing import List, Optional, Literal
+from typing import Any, List, Optional, Literal
 from pydantic import BaseModel
 from src.backend.agents.analyzer import (
     ContractAnalysisEngine,
@@ -28,6 +28,7 @@ from src.backend.agents.analyzer import (
     ThreadNotFoundError,
 )
 from src.backend.agents.checkpointer import CheckpointStoreError
+from src.backend.app.services.rate_limiter import RateLimitExceededError
 import asyncio
 import re
 import tempfile
@@ -48,6 +49,43 @@ def _validate_thread_id(thread_id: Optional[str]) -> str:
     if not _THREAD_ID_RE.match(thread_id):
         raise HTTPException(status_code=400, detail="Invalid thread_id format")
     return thread_id
+
+
+def _rate_limit_response(
+    exc: RateLimitExceededError,
+    thread_id: str,
+    contract_id: Any,
+    policy_id: Optional[int] = None,
+) -> JSONResponse:
+    """Return HTTP 429 with Retry-After and Package A's canonical failed shape."""
+    return JSONResponse(
+        status_code=429,
+        headers={"Retry-After": str(exc.retry_after_seconds)},
+        content={
+            "thread_id": thread_id,
+            "status": "FAILED",
+            "is_interrupted": False,
+            "awaiting_human_decision": False,
+            "failure_reason": str(exc),
+            "error_code": exc.error_code,
+            "retry_after_seconds": exc.retry_after_seconds,
+            "available_at": exc.available_at,
+            "funding_mode": exc.funding_mode,
+            "next_step": [],
+            "state": {
+                "contract_id": contract_id,
+                "policy_id": policy_id,
+                "thread_id": thread_id,
+                "status": "FAILED",
+                "failure_reason": str(exc),
+                "error_code": exc.error_code,
+                "risk_score": None,
+                "compliance_score": None,
+                "awaiting_human_decision": False,
+                "funding_mode": exc.funding_mode,
+            },
+        },
+    )
 
 
 def get_analysis_engine(request: Request) -> ContractAnalysisEngine:
@@ -409,6 +447,8 @@ async def start_graph_analysis(
         )
     except (ContractNotFoundError, PolicyNotFoundError) as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except RateLimitExceededError as exc:
+        return _rate_limit_response(exc, thread_id=session_id, contract_id=contract_id, policy_id=policy_id)
     except CheckpointStoreError as exc:
         return JSONResponse(
             status_code=503,
@@ -476,6 +516,9 @@ async def submit_graph_review(
         raise HTTPException(status_code=409, detail=str(exc))
     except (ThreadNotFoundError, ValueError) as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except RateLimitExceededError as exc:
+        fallback_contract_id = record["contract_id"] if record else ""
+        return _rate_limit_response(exc, thread_id=thread_id, contract_id=fallback_contract_id)
     except CheckpointStoreError as exc:
         return JSONResponse(
             status_code=503,
@@ -502,6 +545,8 @@ async def analyze_contract(
         )
     except (ContractNotFoundError, PolicyNotFoundError) as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except RateLimitExceededError as exc:
+        return _rate_limit_response(exc, thread_id=session_id, contract_id=contract_id, policy_id=policy_id)
     except CheckpointStoreError as exc:
         return JSONResponse(
             status_code=503,

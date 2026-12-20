@@ -113,6 +113,7 @@ export interface GraphState {
   failure_reason?: string | null;
   error_code?: string | null;
   awaiting_human_decision?: boolean;
+  funding_mode?: "platform" | "byok";
   human_action?: "approve" | "reject" | "revise" | null;
   human_feedback?: string | null;
   iteration_count: number;
@@ -126,6 +127,7 @@ export interface AnalysisSession {
   awaiting_human_decision?: boolean;
   failure_reason?: string | null;
   error_code?: string | null;
+  funding_mode?: "platform" | "byok";
   next_step: string[];
   state: GraphState;
 }
@@ -145,6 +147,7 @@ export interface UserSetting {
   selected_embedding: string;
   api_key_masked?: string;
   has_api_key: boolean;
+  funding_mode?: "platform" | "byok";
   ollama_base_url?: string;
   is_active: boolean;
   updated_at?: string | null;

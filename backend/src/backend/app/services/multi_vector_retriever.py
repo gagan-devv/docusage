@@ -43,6 +43,7 @@ class LegalMultiVectorRetriever:
         use_reranker: bool = False,
         filter_metadata: dict[str, Any] | None = None,
         org_id: str | None = None,
+        user_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """
         Retrieve clauses using MultiVector approach.
@@ -62,6 +63,7 @@ class LegalMultiVectorRetriever:
             use_reranker,
             filter_metadata,
             org_id,
+            user_id,
         )
 
     def _retrieve_clauses_sync(
@@ -72,6 +74,7 @@ class LegalMultiVectorRetriever:
         use_reranker: bool,
         filter_metadata: dict[str, Any] | None,
         org_id: str | None = None,
+        user_id: str | None = None,
     ) -> list[dict[str, Any]]:
         conn = None
         try:
@@ -82,7 +85,7 @@ class LegalMultiVectorRetriever:
             resolved_org_id = org_id or _resolve_contract_org_id(cursor, valid_uuid)
             active_model = get_active_embedding_model(org_id=resolved_org_id)
             query_embedding = np.asarray(
-                embed_query(query, org_id=resolved_org_id, local_model_fn=get_embedding_model),
+                embed_query(query, org_id=resolved_org_id, local_model_fn=get_embedding_model, user_id=user_id),
                 dtype=np.float32,
             )
 

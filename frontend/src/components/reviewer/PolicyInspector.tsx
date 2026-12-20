@@ -78,21 +78,35 @@ export const PolicyInspector: React.FC<PolicyInspectorProps> = ({
 
         {/* Graph Status Banner */}
         <div className="bg-surface-secondary border border-border p-3 rounded-xl space-y-2.5">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-medium text-foreground-secondary">LangGraph Status</span>
-            <span
-              className={`font-mono text-[10px] font-semibold px-2 py-0.5 rounded border ${
-                status === "PAUSED_AT_HUMAN_REVIEW" || status === "AWAITING_HUMAN_DECISION"
-                  ? "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30"
-                  : status === "APPROVED_BY_LEGAL" || status === "AUTO_COMPLETED"
-                  ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
-                  : status === "REJECTED_BY_LEGAL" || status === "FAILED"
-                  ? "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30"
-                  : "bg-surface text-foreground-secondary border-border"
-              }`}
-            >
-              {status}
-            </span>
+            <div className="flex items-center gap-1.5">
+              {graphState?.funding_mode && (
+                <span
+                  data-testid="funding-mode-badge"
+                  className={`font-mono text-[10px] font-semibold px-2 py-0.5 rounded border ${
+                    graphState.funding_mode === "platform"
+                      ? "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30"
+                      : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
+                  }`}
+                >
+                  {graphState.funding_mode === "platform" ? "Platform-Funded" : "BYOK"}
+                </span>
+              )}
+              <span
+                className={`font-mono text-[10px] font-semibold px-2 py-0.5 rounded border ${
+                  status === "PAUSED_AT_HUMAN_REVIEW" || status === "AWAITING_HUMAN_DECISION"
+                    ? "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30"
+                    : status === "APPROVED_BY_LEGAL" || status === "AUTO_COMPLETED"
+                    ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
+                    : status === "REJECTED_BY_LEGAL" || status === "FAILED"
+                    ? "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30"
+                    : "bg-surface text-foreground-secondary border-border"
+                }`}
+              >
+                {status}
+              </span>
+            </div>
           </div>
 
           <div className="grid grid-cols-3 gap-2 pt-1 font-mono text-[11px] text-foreground border-t border-border">
