@@ -65,7 +65,7 @@ def test_retrievers_decode_pgvector_strings_and_arrays_and_raise_on_db_error(
                     _vec_literal(q_vec),
                 ),
             ]
-            if params == (contract_id,)
+            if params and params[0] == contract_id
             else []
         ),
     )
@@ -79,7 +79,7 @@ def test_retrievers_decode_pgvector_strings_and_arrays_and_raise_on_db_error(
     assert chunks[0]["id"] == 3
     assert "retrieval_score" in chunks[0]
     assert chunks[0]["retrieval_score"] > 0.0
-    assert any("WHERE contract_id = %s" in sql for sql, _ in conn.executed_queries)
+    assert any("WHERE contract_id = %s AND embedding_model = %s" in sql for sql, _ in conn.executed_queries)
 
     clauses = retrieve_relevant_clauses(query, contract_id, top_k=2)
     assert len(clauses) == 2

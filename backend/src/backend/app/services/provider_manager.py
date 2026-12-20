@@ -27,7 +27,7 @@ SUPPORTED_PROVIDERS = [
         "name": "Google Gemini",
         "requires_api_key": True,
         "llm_models": ["gemini-1.5-pro", "gemini-1.5-flash", "gemini-2.0-flash-exp"],
-        "embedding_models": ["models/embedding-001", "sentence-transformers/all-mpnet-base-v2"],
+        "embedding_models": ["gemini-embedding-001", "models/embedding-001", "sentence-transformers/all-mpnet-base-v2"],
     },
     {
         "id": "ollama",
@@ -210,6 +210,29 @@ async def save_provider_setting(
     finally:
         release_db_connection(conn)
 
+
+def get_active_decrypted_api_key(org_id: Optional[str] = None) -> str:
+    """Fetch and decrypt the API key for the active user_settings row (optionally scoped by org_id)."""
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        if org_id:
+            cursor.execute(
+                "SELECT encrypted_api_key FROM user_settings WHERE org_id = %s AND is_active = TRUE LIMIT 1",
+                (str(org_id),),
+            )
+        else:
+            cursor.execute(
+                "SELECT encrypted_api_key FROM user_settings WHERE is_active = TRUE LIMIT 1"
+            )
+        row = cursor.fetchone()
+        cursor.close()
+        if not row or not row[0]:
+            return ""
+        return decrypt_api_key(row[0])
+    finally:
+        release_db_connection(conn)
+
 async def get_active_setting(org_id: Optional[str] = None) -> Dict[str, Any]:
     conn = get_db_connection()
     try:
@@ -251,5 +274,28 @@ async def get_active_setting(org_id: Optional[str] = None) -> Dict[str, Any]:
             "is_active": row[6],
             "updated_at": row[7].isoformat() if row[7] else None,
         }
+    finally:
+        release_db_connection(conn)
+
+
+def get_active_decrypted_api_key(org_id: Optional[str] = None) -> str:
+    """Fetch and decrypt the API key for the active user_settings row (optionally scoped by org_id)."""
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        if org_id:
+            cursor.execute(
+                "SELECT encrypted_api_key FROM user_settings WHERE org_id = %s AND is_active = TRUE LIMIT 1",
+                (str(org_id),),
+            )
+        else:
+            cursor.execute(
+                "SELECT encrypted_api_key FROM user_settings WHERE is_active = TRUE LIMIT 1"
+            )
+        row = cursor.fetchone()
+        cursor.close()
+        if not row or not row[0]:
+            return ""
+        return decrypt_api_key(row[0])
     finally:
         release_db_connection(conn)

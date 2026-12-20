@@ -11,6 +11,7 @@ from src.backend.app.services.storage import (
 )
 from src.backend.app.utils.file_processing import read_document_pages
 from src.backend.app.utils.helpers import hierarchical_chunk_document
+from src.backend.app.services.embeddings import get_active_embedding_model
 from src.backend.app.services.rag import generate_embeddings
 from src.backend.app.utils.db import get_db_connection, release_db_connection
 
@@ -23,7 +24,31 @@ def _update_ingestion_status(cursor: Any, contract_id: Any, status: str) -> None
     )
 
 
-def ingest_contract_with_parents(contract_id: Any, file_path: str) -> int:
+def _resolve_contract_org_id(contract_id: Any) -> str | None:
+    """Look up contracts.org_id without interfering with main ingestion transaction."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT org_id FROM contracts WHERE id = %s", (str(contract_id),))
+        row = cursor.fetchone()
+        cursor.close()
+        if row and row[0]:
+            import uuid
+            return str(uuid.UUID(str(row[0])))
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            release_db_connection(conn)
+    return None
+
+
+def ingest_contract_with_parents(
+    contract_id: Any,
+    file_path: str,
+    org_id: str | None = None,
+) -> int:
     """
     Updated ingestion with parent-child hierarchy.
     - Stores distinct parent documents (sections) in parent_documents table
@@ -90,11 +115,22 @@ def ingest_contract_with_parents(contract_id: Any, file_path: str) -> int:
             cursor.close()
             return 0
 
+        resolved_org_id = org_id if org_id is not None else _resolve_contract_org_id(contract_id)
+        active_embedding_model = get_active_embedding_model(org_id=resolved_org_id)
+
         parent_texts = [p["text"] for p in parent_documents]
-        parent_embeddings = generate_embeddings(parent_texts)
+        parent_embeddings = (
+            generate_embeddings(parent_texts, org_id=resolved_org_id)
+            if resolved_org_id
+            else generate_embeddings(parent_texts)
+        )
 
         child_texts = [c["text"] for c in child_chunks]
-        child_embeddings = generate_embeddings(child_texts)
+        child_embeddings = (
+            generate_embeddings(child_texts, org_id=resolved_org_id)
+            if resolved_org_id
+            else generate_embeddings(child_texts)
+        )
 
         conn = get_db_connection()
         cursor = conn.cursor()
@@ -108,8 +144,8 @@ def ingest_contract_with_parents(contract_id: Any, file_path: str) -> int:
             cursor.execute(
                 """
                 INSERT INTO parent_documents
-                (contract_id, section_header, clause_type, text, embedding, metadata)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                (contract_id, section_header, clause_type, text, embedding, metadata, embedding_model)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 RETURNING id
                 """,
                 (
@@ -119,6 +155,7 @@ def ingest_contract_with_parents(contract_id: Any, file_path: str) -> int:
                     parent["text"],
                     str(emb),
                     json.dumps(parent["metadata"]),
+                    active_embedding_model,
                 ),
             )
             parent_id = cursor.fetchone()[0]
@@ -129,8 +166,8 @@ def ingest_contract_with_parents(contract_id: Any, file_path: str) -> int:
             cursor.execute(
                 """
                 INSERT INTO clauses
-                (contract_id, text, clause_type, entities, embedding, parent_document_id)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                (contract_id, text, clause_type, entities, embedding, parent_document_id, embedding_model)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     child["contract_id"],
@@ -139,6 +176,7 @@ def ingest_contract_with_parents(contract_id: Any, file_path: str) -> int:
                     json.dumps(child["entities"]),
                     str(emb),
                     str(parent_id),
+                    active_embedding_model,
                 ),
             )
 
