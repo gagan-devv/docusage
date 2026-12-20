@@ -66,8 +66,8 @@ def _lookup_thread_record(thread_id: str) -> Optional[dict]:
         if row:
             return {"contract_id": str(row[0]), "org_id": str(row[1]), "status": row[2]}
         return None
-    except Exception:
-        return None
+    except Exception as exc:
+        raise CheckpointStoreError(f"Thread metadata store unavailable: {exc}") from exc
     finally:
         if conn is not None:
             release_db_connection(conn)
@@ -88,8 +88,13 @@ def _lock_and_fetch_thread_for_review(thread_id: str) -> Optional[dict]:
         if row:
             return {"contract_id": str(row[0]), "org_id": str(row[1]), "status": row[2]}
         return None
-    except Exception:
-        return None
+    except Exception as exc:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise CheckpointStoreError(f"Thread metadata store unavailable: {exc}") from exc
     finally:
         if conn is not None:
             release_db_connection(conn)

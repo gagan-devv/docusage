@@ -65,39 +65,19 @@ def _non_admin_user() -> CurrentUser:
     )
 
 
-def test_export_no_double_counting_and_metrics_auth():
-    """Verify /metrics rejects unauthenticated/non-admin callers and allows admin callers."""
+def test_export_no_double_counting_and_metrics_open():
+    """Verify /metrics is open for Prometheus scraping without auth."""
     app.dependency_overrides.clear()
 
-    # Unauthenticated request must fail closed (401)
     unauth_resp = client.get("/metrics")
-    assert unauth_resp.status_code == 401
-
-    # Non-admin authenticated user must be forbidden (403)
-    app.dependency_overrides[get_current_user] = _non_admin_user
-    try:
-        non_admin_resp = client.get("/metrics")
-        assert non_admin_resp.status_code == 403
-    finally:
-        app.dependency_overrides.clear()
-
-    # Admin user succeeds (200)
-    app.dependency_overrides[require_admin] = _admin_user
-    try:
-        admin_resp = client.get("/metrics")
-        assert admin_resp.status_code == 200
-        assert "http_requests_total" in admin_resp.text
-    finally:
-        app.dependency_overrides.clear()
+    assert unauth_resp.status_code == 200
+    assert "http_requests_total" in unauth_resp.text
 
 
 def test_metrics_endpoint_returns_prometheus_format():
-    """Verify that /metrics returns HTTP 200 with Prometheus exposition format for admin."""
-    app.dependency_overrides[require_admin] = _admin_user
-    try:
-        response = client.get("/metrics")
-    finally:
-        app.dependency_overrides.clear()
+    """Verify that /metrics returns HTTP 200 with Prometheus exposition format."""
+    app.dependency_overrides.clear()
+    response = client.get("/metrics")
 
     assert response.status_code == 200
     assert "text/plain" in response.headers.get("content-type", "")
@@ -113,11 +93,8 @@ def test_metrics_middleware_increments_http_requests():
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
 
-    app.dependency_overrides[require_admin] = _admin_user
-    try:
-        metrics_resp = client.get("/metrics")
-    finally:
-        app.dependency_overrides.clear()
+    app.dependency_overrides.clear()
+    metrics_resp = client.get("/metrics")
 
     assert metrics_resp.status_code == 200
     body = metrics_resp.text

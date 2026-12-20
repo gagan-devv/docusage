@@ -14,8 +14,10 @@ ENV PATH="/opt/venv/bin:$PATH"
 
 COPY requirements.txt .
 
-# Install dependencies into /opt/venv with host-persisted uv cache mount
+# Install dependencies into /opt/venv with host-persisted uv cache mount (CPU-only torch)
 RUN --mount=type=cache,target=/root/.cache/uv \
+    UV_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu \
+    UV_INDEX_STRATEGY=unsafe-best-match \
     uv pip install -r requirements.txt
 
 # Stage 2: Minimal runtime image

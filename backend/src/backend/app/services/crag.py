@@ -16,10 +16,12 @@ GEMINI_AUDIT_MODEL = "gemini-3.8-flash"
 GEMINI_CHEAP_MODEL = "gemini-3.1-flash-lite"
 
 
-async def _resolve_pass_model(gemini_model: str) -> Optional[str]:
+async def _resolve_pass_model(
+    gemini_model: str, org_id: Optional[str] = None
+) -> Optional[str]:
     """Return the Gemini tier model when active provider is 'gemini', else None."""
     try:
-        active_setting = await get_active_setting()
+        active_setting = await get_active_setting(org_id=org_id)
     except Exception as exc:
         logger.debug("Failed to load active provider setting in crag: %s", exc)
         return None
@@ -249,7 +251,8 @@ async def _grade_with_jev(
 
 async def grade_retrieval_quality(
     rule: Dict[str, Any],
-    chunks: List[Dict[str, Any]]
+    chunks: List[Dict[str, Any]],
+    org_id: Optional[str] = None,
 ) -> CRAGEvaluationResult:
     """Evaluate retrieval quality for a specific policy rule across retrieved chunks."""
     rule_name = rule.get("name", "Policy Covenant")
@@ -285,11 +288,12 @@ RETRIEVED DOCUMENT CHUNKS:
 Grade the retrieval quality of these chunks for this rule."""
 
     try:
-        target_model = await _resolve_pass_model(GEMINI_CHEAP_MODEL)
+        target_model = await _resolve_pass_model(GEMINI_CHEAP_MODEL, org_id=org_id)
         raw_res = await hf_service.generate_json(
             system_prompt=GRADER_SYSTEM_PROMPT,
             user_prompt=user_prompt,
             model=target_model,
+            org_id=org_id,
         )
         if not isinstance(raw_res, dict):
             raise CRAGGradingError("CRAG grader returned non-dict response")
@@ -471,7 +475,8 @@ async def audit_covenant_crag(
     rule: Dict[str, Any],
     chunks: List[Dict[str, Any]],
     eval_result: Optional[CRAGEvaluationResult] = None,
-    contract_metadata: Optional[Dict[str, Any]] = None
+    contract_metadata: Optional[Dict[str, Any]] = None,
+    org_id: Optional[str] = None,
 ) -> CRAGFinding:
     """Perform grounded CRAG audit of a policy covenant against filtered chunks."""
     rule_name = rule.get("name", "Policy Covenant")
@@ -507,11 +512,12 @@ VERIFIED CONTRACT CHUNKS:
 Audit this covenant against the verified chunks."""
 
     try:
-        target_model = await _resolve_pass_model(GEMINI_AUDIT_MODEL)
+        target_model = await _resolve_pass_model(GEMINI_AUDIT_MODEL, org_id=org_id)
         raw_res = await hf_service.generate_json(
             system_prompt=AUDITOR_SYSTEM_PROMPT,
             user_prompt=user_prompt,
             model=target_model,
+            org_id=org_id,
         )
         if not isinstance(raw_res, dict):
             raise CRAGAuditError("Auditor returned non-dict response")
@@ -565,7 +571,8 @@ async def execute_crag_audit_pipeline(
     rules: List[Dict[str, Any]],
     candidate_chunks_by_rule: Dict[str, List[Dict[str, Any]]],
     contract_metadata: Optional[Dict[str, Any]] = None,
-    concurrency_limit: int = 5
+    concurrency_limit: int = 5,
+    org_id: Optional[str] = None,
 ) -> List[CRAGFinding]:
     """Execute the full CRAG pipeline concurrently across all rules with concurrency bounding."""
     if not rules:
@@ -599,7 +606,7 @@ async def execute_crag_audit_pipeline(
                 raw_chunks = candidate_chunks_by_rule.get(r_name, [])
             
             # Step 1: Retrieval Quality Grading
-            eval_res = await grade_retrieval_quality(rule, raw_chunks)
+            eval_res = await grade_retrieval_quality(rule, raw_chunks, org_id=org_id)
             
             # Step 2: Knowledge Strip-and-Recompose
             filtered_chunks = filter_and_recompose_chunks(raw_chunks, eval_res)
@@ -609,7 +616,8 @@ async def execute_crag_audit_pipeline(
                 rule=rule,
                 chunks=filtered_chunks,
                 eval_result=eval_res,
-                contract_metadata=contract_metadata
+                contract_metadata=contract_metadata,
+                org_id=org_id,
             )
             return finding
 
@@ -664,7 +672,8 @@ Return valid JSON matching this schema:
 
 async def classify_contract_type(
     sample_text: str,
-    available_policies: List[Dict[str, Any]]
+    available_policies: List[Dict[str, Any]],
+    org_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Classify contract and recommend the optimal policy."""
     if not available_policies:
@@ -680,11 +689,12 @@ async def classify_contract_type(
     sys_prompt = CLASSIFIER_SYSTEM_PROMPT.replace("{policies_text}", policies_text)
 
     try:
-        target_model = await _resolve_pass_model(GEMINI_CHEAP_MODEL)
+        target_model = await _resolve_pass_model(GEMINI_CHEAP_MODEL, org_id=org_id)
         res = await hf_service.generate_json(
             system_prompt=sys_prompt,
             user_prompt=user_prompt,
             model=target_model,
+            org_id=org_id,
         )
         if not isinstance(res, dict):
             raise PolicyClassificationError("Classifier returned non-dict response")
@@ -711,7 +721,8 @@ async def classify_contract_type(
 async def refine_findings_with_feedback(
     human_feedback: str,
     current_findings: List[CRAGFinding],
-    contract_name: str
+    contract_name: str,
+    org_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Refine findings using LLM synthesis based on counsel revision feedback."""
     findings_json = json.dumps([f.model_dump() for f in current_findings], indent=2)
@@ -722,11 +733,12 @@ async def refine_findings_with_feedback(
     )
 
     try:
-        target_model = await _resolve_pass_model(GEMINI_AUDIT_MODEL)
+        target_model = await _resolve_pass_model(GEMINI_AUDIT_MODEL, org_id=org_id)
         res = await hf_service.generate_json(
             system_prompt=REFINEMENT_SYSTEM_PROMPT,
             user_prompt=user_prompt,
             model=target_model,
+            org_id=org_id,
         )
         if not isinstance(res, dict):
             raise RefinementError("Refinement LLM returned non-dict response")

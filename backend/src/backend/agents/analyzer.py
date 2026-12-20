@@ -270,6 +270,7 @@ async def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
     candidate_chunks = state.get("candidate_chunks", {})
     contract_meta = fetch_contract_metadata(state["contract_id"])
     counsel_notes = state.get("counsel_notes")
+    org_id = state.get("org_id")
 
     is_revision = state.get("human_action") == "revise" and bool(state.get("crag_findings"))
 
@@ -282,6 +283,7 @@ async def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
                     state.get("human_feedback", ""),
                     findings,
                     contract_meta.get("name", "document"),
+                    org_id=org_id,
                 )
                 findings = refine_res.get("findings", findings)
                 risk_score = refine_res.get("risk_score", risk_score)
@@ -298,7 +300,9 @@ async def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
                 }
     else:
         try:
-            findings = await execute_crag_audit_pipeline(rules, candidate_chunks, contract_meta)
+            findings = await execute_crag_audit_pipeline(
+                rules, candidate_chunks, contract_meta, org_id=org_id
+            )
         except Exception as exc:
             err_msg = f"CRAG audit pipeline failed: {exc}"
             logger.error(err_msg)

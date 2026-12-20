@@ -38,15 +38,21 @@ class LLMResponseError(RuntimeError):
     """Raised when the LLM returns an empty or non-JSON response."""
 
 
-def _get_active_decrypted_api_key() -> str:
-    """Fetch and decrypt the API key for the active user_settings row."""
+def _get_active_decrypted_api_key(org_id: Optional[str] = None) -> str:
+    """Fetch and decrypt the API key for the active user_settings row scoped by org_id."""
     conn = None
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
-        cursor.execute(
-            "SELECT encrypted_api_key FROM user_settings WHERE is_active = TRUE LIMIT 1"
-        )
+        if org_id:
+            cursor.execute(
+                "SELECT encrypted_api_key FROM user_settings WHERE org_id = %s AND is_active = TRUE LIMIT 1",
+                (str(org_id),),
+            )
+        else:
+            cursor.execute(
+                "SELECT encrypted_api_key FROM user_settings WHERE org_id IS NULL AND is_active = TRUE LIMIT 1"
+            )
         row = cursor.fetchone()
         cursor.close()
         if not row or not row[0]:
@@ -54,7 +60,7 @@ def _get_active_decrypted_api_key() -> str:
         return decrypt_api_key(row[0])
     except Exception as exc:
         logger.warning("Failed to read active provider API key: %s", exc)
-        return ""
+        raise LLMUnavailableError(f"Failed to load active provider API key: {exc}") from exc
     finally:
         if conn is not None:
             release_db_connection(conn)
@@ -126,12 +132,13 @@ class HFInferenceService:
         max_tokens: int,
         temperature: float,
         active_setting: Dict[str, Any],
+        org_id: Optional[str] = None,
     ) -> str:
         """Invoke configured HTTP-based LLM provider and return raw text content."""
         full_system = f"{system_prompt}{JSON_SYSTEM_SUFFIX}"
 
         if provider == "openai":
-            api_key = active_setting.get("api_key") or _get_active_decrypted_api_key()
+            api_key = active_setting.get("api_key") or _get_active_decrypted_api_key(org_id=org_id)
             if not api_key:
                 raise LLMUnavailableError("OpenAI API key is not configured.")
             async with httpx.AsyncClient(timeout=30.0) as client:
@@ -156,7 +163,7 @@ class HFInferenceService:
                 return data["choices"][0]["message"]["content"]
 
         if provider == "anthropic":
-            api_key = active_setting.get("api_key") or _get_active_decrypted_api_key()
+            api_key = active_setting.get("api_key") or _get_active_decrypted_api_key(org_id=org_id)
             if not api_key:
                 raise LLMUnavailableError("Anthropic API key is not configured.")
             async with httpx.AsyncClient(timeout=30.0) as client:
@@ -180,7 +187,7 @@ class HFInferenceService:
                 return data["content"][0]["text"]
 
         if provider == "gemini":
-            api_key = active_setting.get("api_key") or _get_active_decrypted_api_key()
+            api_key = active_setting.get("api_key") or _get_active_decrypted_api_key(org_id=org_id)
             if not api_key:
                 raise LLMUnavailableError("Gemini API key is not configured.")
             normalized_model = re.sub(r"^(?:models/)+", "", (model or "").strip())
@@ -315,13 +322,14 @@ class HFInferenceService:
         model: Optional[str] = None,
         max_tokens: int = 1500,
         temperature: float = 0.1,
+        org_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Generate structured JSON response from the active LLM provider, failing closed."""
         try:
-            active_setting = await get_active_setting()
+            active_setting = await get_active_setting(org_id=org_id)
         except Exception as exc:
             logger.warning("Failed to load active provider setting: %s", exc)
-            active_setting = {}
+            raise LLMUnavailableError(f"Failed to load active provider setting: {exc}") from exc
 
         provider = str(active_setting.get("provider") or "local").strip().lower()
 
@@ -338,6 +346,7 @@ class HFInferenceService:
                         max_tokens=max_tokens,
                         temperature=temperature,
                         active_setting=active_setting,
+                        org_id=org_id,
                     )
                     return self._extract_json(raw_content)
                 except (LLMUnavailableError, LLMResponseError):
