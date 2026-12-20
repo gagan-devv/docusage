@@ -24,7 +24,8 @@ export default function ContractReviewPage() {
   const [contractError, setContractError] = useState<string | null>(null);
   const [clauses, setClauses] = useState<ContractClause[]>([]);
   const [policies, setPolicies] = useState<Policy[]>([]);
-  const [selectedPolicyId, setSelectedPolicyId] = useState<number>(1);
+  const [policiesLoaded, setPoliciesLoaded] = useState(false);
+  const [selectedPolicyId, setSelectedPolicyId] = useState<number | null>(null);
   const [policy, setPolicy] = useState<Policy | null>(null);
   const [graphState, setGraphState] = useState<GraphState | null>(null);
   const [threadId, setThreadId] = useState<string | null>(null);
@@ -36,6 +37,7 @@ export default function ContractReviewPage() {
   const [mobileTab, setMobileTab] = useState<ReviewerViewTab>("document");
 
   const handleExportPdf = async () => {
+    if (selectedPolicyId === null) return;
     try {
       setNotice({ msg: "Generating PDF Compliance Certificate...", type: "info" });
       const blob = await api.downloadExportPdf(contractId, selectedPolicyId);
@@ -54,6 +56,7 @@ export default function ContractReviewPage() {
   };
 
   const handleExportJson = async () => {
+    if (selectedPolicyId === null) return;
     try {
       const data = await api.getAuditJson(contractId, selectedPolicyId);
       const jsonStr = JSON.stringify(data, null, 2);
@@ -81,13 +84,25 @@ export default function ContractReviewPage() {
       .then((res) => setIsPersonalWorkspace(Boolean(res.user?.is_personal_workspace)))
       .catch(() => {});
     api
-      .getPolicies()
+      .listPolicies()
       .then((pols: Policy[]) => {
         if (pols && pols.length > 0) {
           setPolicies(pols);
+          setSelectedPolicyId((prev) =>
+            prev !== null && pols.some((p) => p.id === prev) ? prev : pols[0].id
+          );
+        } else {
+          setPolicies([]);
+          setSelectedPolicyId(null);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        setPolicies([]);
+        setSelectedPolicyId(null);
+      })
+      .finally(() => {
+        setPoliciesLoaded(true);
+      });
   }, []);
 
   useEffect(() => {
@@ -119,7 +134,7 @@ export default function ContractReviewPage() {
 
   // 3. Start or resume LangGraph review session with selected policy
   useEffect(() => {
-    if (!contractId || !contract) return;
+    if (!contractId || !contract || selectedPolicyId === null) return;
 
     const storageKey = `docusage_thread_${contractId}_pol${selectedPolicyId}`;
     const savedThreadId =
@@ -166,8 +181,12 @@ export default function ContractReviewPage() {
   }, [contractId, contract, selectedPolicyId]);
 
   useEffect(() => {
-    const activePol = policies.find((p) => p.id === selectedPolicyId);
-    if (activePol) setPolicy(activePol);
+    if (selectedPolicyId === null) {
+      setPolicy(null);
+      return;
+    }
+    const activePol = policies.find((p) => p.id === selectedPolicyId) || null;
+    setPolicy(activePol);
   }, [policies, selectedPolicyId]);
 
   const handleDecision = async (action: "approve" | "reject" | "revise", feedback?: string) => {
@@ -268,23 +287,34 @@ export default function ContractReviewPage() {
           <div className="flex items-center space-x-1.5 bg-surface-secondary border border-border rounded-lg px-2.5 py-1 text-xs font-mono shadow-xs">
             <ShieldCheck className="w-3.5 h-3.5 text-amber-500 shrink-0" />
             <span className="text-foreground-secondary text-[10px] uppercase tracking-wider hidden sm:inline">Policy:</span>
-            <select
-              value={selectedPolicyId}
-              onChange={(e) => setSelectedPolicyId(Number(e.target.value))}
-              className="bg-transparent text-foreground text-xs font-sans focus:outline-none cursor-pointer pr-1"
-            >
-              {policies.length > 0 ? (
-                policies.map((p) => (
+            {policies.length > 0 ? (
+              <select
+                value={selectedPolicyId ?? ""}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setSelectedPolicyId(val ? Number(val) : null);
+                }}
+                aria-label="Select compliance policy"
+                className="bg-transparent text-foreground text-xs font-sans focus:outline-none cursor-pointer pr-1"
+              >
+                {policies.map((p) => (
                   <option key={p.id} value={p.id} className="bg-surface text-foreground">
                     {p.name}
                   </option>
-                ))
-              ) : (
-                <option value={1} className="bg-surface text-foreground">
-                  Standard Enterprise Policy
-                </option>
-              )}
-            </select>
+                ))}
+              </select>
+            ) : policiesLoaded ? (
+              <Link
+                href="/policies"
+                className="text-amber-600 dark:text-amber-400 hover:underline font-sans text-xs pr-1"
+              >
+                No policies — Create a policy
+              </Link>
+            ) : (
+              <span className="text-foreground-secondary font-sans text-xs pr-1">
+                Loading policies...
+              </span>
+            )}
           </div>
 
           {!isPersonalWorkspace && (
@@ -302,7 +332,8 @@ export default function ContractReviewPage() {
           <button
             type="button"
             onClick={handleExportPdf}
-            className="flex items-center space-x-1 px-2.5 py-1 min-h-[30px] rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 transition-colors font-mono text-[11px]"
+            disabled={selectedPolicyId === null}
+            className="flex items-center space-x-1 px-2.5 py-1 min-h-[30px] rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 disabled:opacity-50 disabled:cursor-not-allowed text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 transition-colors font-mono text-[11px]"
             title="Download PDF Compliance Certificate"
           >
             <Download className="w-3.5 h-3.5 text-emerald-500" />
@@ -312,7 +343,8 @@ export default function ContractReviewPage() {
           <button
             type="button"
             onClick={handleExportJson}
-            className="flex items-center space-x-1 px-2.5 py-1 min-h-[30px] rounded-lg bg-surface-secondary hover:bg-surface-tertiary text-foreground border border-border transition-colors font-mono text-[11px]"
+            disabled={selectedPolicyId === null}
+            className="flex items-center space-x-1 px-2.5 py-1 min-h-[30px] rounded-lg bg-surface-secondary hover:bg-surface-tertiary disabled:opacity-50 disabled:cursor-not-allowed text-foreground border border-border transition-colors font-mono text-[11px]"
             title="Download JSON Audit Findings"
           >
             <FileCode className="w-3.5 h-3.5 text-amber-500" />
@@ -320,6 +352,21 @@ export default function ContractReviewPage() {
           </button>
         </div>
       </div>
+
+      {/* Empty-policy prompt banner */}
+      {policiesLoaded && policies.length === 0 && (
+        <div className="px-4 sm:px-6 py-2.5 border-b bg-amber-500/10 border-amber-500/20 text-amber-700 dark:text-amber-300 text-xs flex items-center justify-between gap-3">
+          <span className="font-mono">
+            No compliance policies exist in this workspace yet. Create or select a policy to start an audit.
+          </span>
+          <Link
+            href="/policies"
+            className="shrink-0 px-2.5 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/30 font-medium transition-colors"
+          >
+            Create Policy
+          </Link>
+        </div>
+      )}
 
       {/* Notice Banner */}
       {notice && (
