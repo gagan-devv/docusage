@@ -4,10 +4,12 @@ export interface Contract {
   file_path: string;
   metadata: Record<string, any>;
   created_at: string;
+  updated_at?: string | null;
   org_id?: string;
   created_by_user_id?: string;
   access_scope?: string;
   ingestion_status?: string;
+  ingestion_error?: string | null;
   task_id?: string | null;
 }
 

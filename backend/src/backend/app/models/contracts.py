@@ -13,7 +13,9 @@ class ContractResponse(BaseModel):
     file_path: str
     metadata: Dict[str, Any]
     created_at: datetime
+    updated_at: Optional[datetime] = None
     ingestion_status: str = "pending"
+    ingestion_error: Optional[str] = None
     task_id: Optional[str] = None
 
 class EvalResponse(BaseModel):

@@ -1,7 +1,8 @@
+from datetime import datetime, timezone
 import json
 import logging
 import os
-from typing import Any
+from typing import Any, Optional
 from src.backend.worker.celery_app import celery_app
 from src.backend.app.config import settings
 from src.backend.app.services.storage import (
@@ -17,11 +18,53 @@ from src.backend.app.utils.db import get_db_connection, release_db_connection
 
 logger = logging.getLogger("docusage.worker")
 
-def _update_ingestion_status(cursor: Any, contract_id: Any, status: str) -> None:
-    cursor.execute(
-        "UPDATE contracts SET ingestion_status = %s WHERE id = %s",
-        (status, str(contract_id)),
-    )
+
+def _update_ingestion_status(
+    cursor: Any,
+    contract_id: Any,
+    status: str,
+    error: Optional[str] = None,
+) -> None:
+    updated_at = datetime.now(timezone.utc).isoformat()
+    clean_error = str(error).strip()[:2000] if error else None
+    if clean_error is None:
+        cursor.execute(
+            """
+            UPDATE contracts
+            SET ingestion_status = %s,
+                metadata = (COALESCE(metadata, '{}'::jsonb) - 'ingestion_error')
+                           || jsonb_build_object('ingestion_updated_at', %s)
+            WHERE id = %s
+            """,
+            (status, updated_at, str(contract_id)),
+        )
+    else:
+        cursor.execute(
+            """
+            UPDATE contracts
+            SET ingestion_status = %s,
+                metadata = COALESCE(metadata, '{}'::jsonb)
+                           || jsonb_build_object('ingestion_error', %s, 'ingestion_updated_at', %s)
+            WHERE id = %s
+            """,
+            (status, clean_error, updated_at, str(contract_id)),
+        )
+
+
+def _mark_processing(contract_id: Any) -> None:
+    """Persist ingestion_status='processing' and clear stale errors before work begins."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        _update_ingestion_status(cursor, contract_id, "processing", error=None)
+        conn.commit()
+        cursor.close()
+    except Exception as status_err:
+        logger.debug("Could not mark ingestion_status='processing' for %s: %s", contract_id, status_err)
+    finally:
+        if conn is not None:
+            release_db_connection(conn)
 
 
 def _resolve_contract_org_id(contract_id: Any) -> str | None:
@@ -57,6 +100,7 @@ def ingest_contract_with_parents(
     """
     conn = None
     try:
+        _mark_processing(contract_id)
         with materialize_contract_for_reading(file_path) as target_path:
             pages = read_document_pages(target_path)
 
@@ -186,13 +230,14 @@ def ingest_contract_with_parents(
         return len(child_chunks)
     except Exception as e:
         logger.error(f"Ingestion failed for contract {contract_id}: {e}")
+        error_message = str(e).strip() or type(e).__name__
         try:
             if conn is None:
                 conn = get_db_connection()
             else:
                 conn.rollback()
             err_cursor = conn.cursor()
-            _update_ingestion_status(err_cursor, contract_id, "failed")
+            _update_ingestion_status(err_cursor, contract_id, "failed", error=error_message)
             conn.commit()
             err_cursor.close()
         except Exception as status_err:
