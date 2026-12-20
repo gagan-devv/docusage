@@ -8,9 +8,10 @@ import { PolicyInspector } from "@/components/reviewer/PolicyInspector";
 import { DecisionDock } from "@/components/reviewer/DecisionDock";
 import { api } from "@/lib/api";
 import { Contract, Policy, GraphState, AnalysisSession, ContractClause, ClauseHighlight, UserSetting } from "@/types";
-import { ArrowLeft, UserPlus, ShieldCheck, Download, FileText, FileCode } from "lucide-react";
+import { ArrowLeft, UserPlus, ShieldCheck, Download, FileText, FileCode, RotateCw } from "lucide-react";
 import Link from "next/link";
 import { AccessGrantModal } from "@/components/contracts/AccessGrantModal";
+import { IngestionStatusBadge } from "@/components/contracts/ContractTable";
 
 type ReviewerViewTab = "document" | "inspector";
 
@@ -80,6 +81,7 @@ export default function ContractReviewPage() {
   const [notice, setNotice] = useState<{ msg: string; type: "success" | "error" | "info" } | null>(null);
   const [isGrantModalOpen, setIsGrantModalOpen] = useState(false);
   const [mobileTab, setMobileTab] = useState<ReviewerViewTab>("document");
+  const [retryingIngestion, setRetryingIngestion] = useState(false);
 
   const handleExportPdf = async () => {
     if (selectedPolicyId === null) return;
@@ -204,6 +206,43 @@ export default function ContractReviewPage() {
     activeSetting?.status_reason ||
     graphState?.failure_reason ||
     "No LLM provider credentials configured. Configure a provider in Settings to run an audit.";
+
+  const contractIngestionStatus = contract?.ingestion_status?.toLowerCase();
+  useEffect(() => {
+    if (!contractId || (contractIngestionStatus !== "queued" && contractIngestionStatus !== "processing")) {
+      return;
+    }
+    const timer = setInterval(async () => {
+      try {
+        const refreshed = await api.getContract(contractId);
+        if (refreshed && refreshed.id) {
+          setContract(refreshed);
+          if (refreshed.ingestion_status === "completed") {
+            const cls = await api.getContractClauses(contractId).catch(() => []);
+            setClauses(cls || []);
+          }
+        }
+      } catch {
+        // Keep polling on transient errors
+      }
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [contractId, contractIngestionStatus]);
+
+  const handleRetryIngestion = async () => {
+    if (!contract) return;
+    setRetryingIngestion(true);
+    setNotice(null);
+    try {
+      const updated = await api.retryIngestion(contract.id);
+      setContract(updated);
+      setNotice({ msg: "Ingestion re-queued. Processing contract...", type: "info" });
+    } catch (err: any) {
+      setNotice({ msg: err?.message || "Failed to retry ingestion.", type: "error" });
+    } finally {
+      setRetryingIngestion(false);
+    }
+  };
 
   // 3. Start or resume LangGraph review session with selected policy
   useEffect(() => {
@@ -390,6 +429,7 @@ export default function ContractReviewPage() {
           </Link>
           <span className="text-foreground-muted">/</span>
           <span className="text-foreground font-semibold truncate max-w-[180px] sm:max-w-xs">{contract.name}</span>
+          {contract.ingestion_status && <IngestionStatusBadge status={contract.ingestion_status} />}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -483,6 +523,41 @@ export default function ContractReviewPage() {
           </Link>
         </div>
       )}
+
+      {/* Ingestion in-progress or failed banner */}
+      {contract.ingestion_status &&
+        ["queued", "processing", "failed"].includes(contract.ingestion_status.toLowerCase()) && (
+          <div
+            className={`px-4 sm:px-6 py-2.5 border-b text-xs flex items-center justify-between gap-3 ${
+              contract.ingestion_status.toLowerCase() === "failed"
+                ? "bg-rose-500/10 border-rose-500/20 text-rose-700 dark:text-rose-300"
+                : "bg-blue-500/10 border-blue-500/20 text-blue-700 dark:text-blue-300"
+            }`}
+          >
+            <span className="font-mono">
+              {contract.ingestion_status.toLowerCase() === "failed"
+                ? `Ingestion failed: ${
+                    contract.ingestion_error ||
+                    (contract.metadata?.ingestion_error as string | undefined) ||
+                    "Unknown error"
+                  }`
+                : contract.ingestion_status.toLowerCase() === "processing"
+                ? "Contract is currently being chunked and indexed..."
+                : "Contract is queued for ingestion..."}
+            </span>
+            {contract.ingestion_status.toLowerCase() === "failed" && (
+              <button
+                type="button"
+                onClick={handleRetryIngestion}
+                disabled={retryingIngestion}
+                className="shrink-0 inline-flex items-center space-x-1 px-2.5 py-1 rounded bg-rose-500/20 hover:bg-rose-500/30 disabled:opacity-50 border border-rose-500/30 font-medium transition-colors"
+              >
+                <RotateCw className={`w-3 h-3 ${retryingIngestion ? "animate-spin" : ""}`} />
+                <span>{retryingIngestion ? "Retrying..." : "Retry Ingestion"}</span>
+              </button>
+            )}
+          </div>
+        )}
 
       {/* Empty-policy prompt banner */}
       {policiesLoaded && policies.length === 0 && (

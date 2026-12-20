@@ -1,8 +1,20 @@
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 from src.backend.app.utils.db import get_db_connection, release_db_connection
 from src.backend.app.models.contracts import ContractResponse, EvalResponse
+
+
+def _parse_updated_at(raw_ts: object) -> Optional[datetime]:
+    if isinstance(raw_ts, datetime):
+        return raw_ts
+    if isinstance(raw_ts, str) and raw_ts.strip():
+        try:
+            return datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    return None
 
 
 def _row_to_contract(row) -> ContractResponse:
@@ -10,13 +22,17 @@ def _row_to_contract(row) -> ContractResponse:
     parsed_meta = raw_meta if isinstance(raw_meta, dict) else json.loads(raw_meta) if raw_meta else {}
     ingestion_status = row[5] if len(row) > 5 and row[5] else "pending"
     task_id = row[6] if len(row) > 6 else None
+    ingestion_error = parsed_meta.get("ingestion_error")
+    updated_at = _parse_updated_at(parsed_meta.get("ingestion_updated_at"))
     return ContractResponse(
         id=str(row[0]),
         name=row[1],
         file_path=row[2],
         metadata=parsed_meta,
         created_at=row[4],
+        updated_at=updated_at,
         ingestion_status=ingestion_status,
+        ingestion_error=ingestion_error,
         task_id=task_id,
     )
 
@@ -65,15 +81,38 @@ async def update_contract_ingestion_state(
     contract_id: str,
     ingestion_status: str,
     task_id: Optional[str] = None,
+    ingestion_error: Optional[str] = None,
 ) -> None:
-    """Persist ingestion_status and task_id for a contract."""
+    """Persist ingestion_status, task_id, ingestion_error, and updated timestamp for a contract."""
+    updated_at = datetime.now(timezone.utc).isoformat()
+    clean_error = str(ingestion_error)[:2000] if ingestion_error else None
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
-        cursor.execute(
-            "UPDATE contracts SET ingestion_status = %s, task_id = %s WHERE id = %s",
-            (ingestion_status, task_id, str(contract_id)),
-        )
+        if clean_error is None:
+            cursor.execute(
+                """
+                UPDATE contracts
+                SET ingestion_status = %s,
+                    task_id = %s,
+                    metadata = (COALESCE(metadata, '{}'::jsonb) - 'ingestion_error')
+                               || jsonb_build_object('ingestion_updated_at', %s)
+                WHERE id = %s
+                """,
+                (ingestion_status, task_id, updated_at, str(contract_id)),
+            )
+        else:
+            cursor.execute(
+                """
+                UPDATE contracts
+                SET ingestion_status = %s,
+                    task_id = %s,
+                    metadata = COALESCE(metadata, '{}'::jsonb)
+                               || jsonb_build_object('ingestion_error', %s, 'ingestion_updated_at', %s)
+                WHERE id = %s
+                """,
+                (ingestion_status, task_id, clean_error, updated_at, str(contract_id)),
+            )
         conn.commit()
         cursor.close()
     finally:

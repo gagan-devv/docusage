@@ -10,7 +10,12 @@ from src.backend.app.services.storage import (
     store_contract_file,
 )
 from src.backend.app.models.contracts import ContractCreate, ContractResponse, EvalResponse
-from src.backend.app.routes.auth import get_current_user, get_accessible_contract_id, get_admin_contract_id
+from src.backend.app.routes.auth import (
+    get_current_user,
+    get_accessible_contract_id,
+    get_editable_contract_id,
+    get_admin_contract_id,
+)
 from src.backend.app.services.rbac import CurrentUser, check_contract_access
 from src.backend.app.utils.db import get_db_connection, release_db_connection
 from typing import List, Optional, Literal
@@ -179,16 +184,32 @@ async def upload_contract(file: UploadFile = File(...), user: CurrentUser = Depe
         async_result = ingest_contract_task.delay(contract.id, file_path)
         task_id = getattr(async_result, "id", None)
         ingestion_status = "queued"
-        await update_contract_ingestion_state(contract.id, ingestion_status=ingestion_status, task_id=task_id)
+        await update_contract_ingestion_state(
+            contract.id,
+            ingestion_status=ingestion_status,
+            task_id=task_id,
+            ingestion_error=None,
+        )
     except Exception:
         try:
             from src.backend.worker.tasks import ingest_contract
             ingest_contract(contract.id, file_path)
             ingestion_status = "completed"
-            await update_contract_ingestion_state(contract.id, ingestion_status=ingestion_status, task_id=None)
-        except Exception:
+            await update_contract_ingestion_state(
+                contract.id,
+                ingestion_status=ingestion_status,
+                task_id=None,
+                ingestion_error=None,
+            )
+        except Exception as exc:
+            err_msg = str(exc).strip() or type(exc).__name__
             try:
-                await update_contract_ingestion_state(contract.id, ingestion_status="failed", task_id=None)
+                await update_contract_ingestion_state(
+                    contract.id,
+                    ingestion_status="failed",
+                    task_id=None,
+                    ingestion_error=err_msg,
+                )
             except Exception:
                 pass
             raise HTTPException(
@@ -198,6 +219,7 @@ async def upload_contract(file: UploadFile = File(...), user: CurrentUser = Depe
 
     contract.task_id = task_id
     contract.ingestion_status = ingestion_status
+    contract.ingestion_error = None
     return contract
 
 @router.get("/", response_model=List[ContractResponse])
@@ -238,6 +260,71 @@ async def get_contract_by_id(contract_id: str = Depends(get_accessible_contract_
     contract = await get_contract(contract_id)
     if not contract:
         raise HTTPException(status_code=404, detail="Contract not found")
+    return contract
+
+
+@router.post("/{contract_id}/retry-ingestion", response_model=ContractResponse)
+async def retry_contract_ingestion(contract_id: str = Depends(get_editable_contract_id)):
+    from src.backend.app.services.contracts import update_contract_ingestion_state
+
+    contract = await get_contract(contract_id)
+    if not contract:
+        raise HTTPException(status_code=404, detail="Contract not found")
+
+    task_id = None
+    ingestion_status = "queued"
+    await update_contract_ingestion_state(
+        contract.id,
+        ingestion_status=ingestion_status,
+        task_id=None,
+        ingestion_error=None,
+    )
+
+    try:
+        from src.backend.worker.tasks import ingest_contract_task
+        async_result = ingest_contract_task.delay(contract.id, contract.file_path)
+        task_id = getattr(async_result, "id", None)
+        await update_contract_ingestion_state(
+            contract.id,
+            ingestion_status=ingestion_status,
+            task_id=task_id,
+            ingestion_error=None,
+        )
+    except Exception:
+        try:
+            from src.backend.worker.tasks import ingest_contract
+            ingest_contract(contract.id, contract.file_path)
+            ingestion_status = "completed"
+            await update_contract_ingestion_state(
+                contract.id,
+                ingestion_status=ingestion_status,
+                task_id=None,
+                ingestion_error=None,
+            )
+        except Exception as exc:
+            err_msg = str(exc).strip() or type(exc).__name__
+            try:
+                await update_contract_ingestion_state(
+                    contract.id,
+                    ingestion_status="failed",
+                    task_id=None,
+                    ingestion_error=err_msg,
+                )
+            except Exception:
+                pass
+            raise HTTPException(
+                status_code=503,
+                detail="Contract ingestion service unavailable",
+            )
+
+    updated = await get_contract(contract.id)
+    if updated:
+        return updated
+
+    contract.task_id = task_id
+    contract.ingestion_status = ingestion_status
+    contract.ingestion_error = None
+    contract.metadata = {k: v for k, v in (contract.metadata or {}).items() if k != "ingestion_error"}
     return contract
 
 @router.get("/{contract_id}/download")

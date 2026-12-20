@@ -73,6 +73,12 @@ async def get_accessible_contract_id(contract_id: str, user: CurrentUser = Depen
     return contract_id
 
 
+async def get_editable_contract_id(contract_id: str, user: CurrentUser = Depends(get_current_user)) -> str:
+    if not await check_contract_access(user, contract_id, required_level="edit"):
+        raise HTTPException(status_code=403, detail="Forbidden: Insufficient seniority priority or edit permissions")
+    return contract_id
+
+
 async def get_admin_contract_id(contract_id: str, user: CurrentUser = Depends(get_current_user)) -> str:
     if not await check_contract_access(user, contract_id, required_level="admin"):
         raise HTTPException(status_code=403, detail="Forbidden: Administrator or Owner access required for this contract")

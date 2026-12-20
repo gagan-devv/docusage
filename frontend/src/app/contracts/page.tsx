@@ -17,24 +17,43 @@ export default function ContractsPage() {
   const [isLoading, setIsLoading] = useState(true);
   const [isUploadOpen, setIsUploadOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [retryingIds, setRetryingIds] = useState<Array<string | number>>([]);
 
-  const loadContracts = async () => {
-    setIsLoading(true);
-    setErrorMsg(null);
+  const loadContracts = async (silent = false) => {
+    if (!silent) {
+      setIsLoading(true);
+      setErrorMsg(null);
+    }
     try {
       const data = await api.listContracts(0, 100);
       setContracts(data);
     } catch (err: any) {
-      setContracts([]);
-      setErrorMsg(err?.message || "Failed to load contracts.");
+      if (!silent) {
+        setContracts([]);
+        setErrorMsg(err?.message || "Failed to load contracts.");
+      }
     } finally {
-      setIsLoading(false);
+      if (!silent) {
+        setIsLoading(false);
+      }
     }
   };
 
   useEffect(() => {
     loadContracts();
   }, []);
+
+  const hasActiveIngestion = contracts.some(
+    (c) => c.ingestion_status === "queued" || c.ingestion_status === "processing"
+  );
+
+  useEffect(() => {
+    if (!hasActiveIngestion) return;
+    const timer = setInterval(() => {
+      loadContracts(true);
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [hasActiveIngestion]);
 
   const handleDelete = async (id: string | number) => {
     setErrorMsg(null);
@@ -46,11 +65,26 @@ export default function ContractsPage() {
     }
   };
 
+  const handleRetryIngestion = async (id: string | number) => {
+    setErrorMsg(null);
+    setRetryingIds((prev) => [...prev, id]);
+    try {
+      const updated = await api.retryIngestion(id);
+      setContracts((prev) => prev.map((c) => (c.id === id ? updated : c)));
+    } catch (err: any) {
+      setErrorMsg(err?.message || "Failed to retry ingestion.");
+    } finally {
+      setRetryingIds((prev) => prev.filter((item) => item !== id));
+    }
+  };
+
   const filtered = contracts.filter((c) => {
     const matchesSearch = c.name.toLowerCase().includes(search.toLowerCase());
     if (!matchesSearch) return false;
     const status = c.ingestion_status || "pending";
-    if (activeTab === "pending") return status === "pending" || status === "processing" || status === "failed";
+    if (activeTab === "pending") {
+      return status === "pending" || status === "queued" || status === "processing" || status === "failed";
+    }
     if (activeTab === "compliant") return status === "completed";
     return true;
   });
@@ -140,13 +174,15 @@ export default function ContractsPage() {
           contracts={filtered}
           isLoading={isLoading}
           onDeleteContract={handleDelete}
+          onRetryIngestion={handleRetryIngestion}
+          retryingIds={retryingIds}
         />
       </main>
 
       <UploadModal
         isOpen={isUploadOpen}
         onClose={() => setIsUploadOpen(false)}
-        onUploadSuccess={loadContracts}
+        onUploadSuccess={() => loadContracts()}
       />
     </div>
   );

@@ -253,6 +253,10 @@ export const api = {
     return fetchJson(`/contracts/${id}`, { method: "DELETE" });
   },
 
+  async retryIngestion(id: string | number): Promise<Contract> {
+    return fetchJson(`/contracts/${id}/retry-ingestion`, { method: "POST" });
+  },
+
   async getTaskStatus(taskId: string): Promise<{ task_id: string; status: string; ready: boolean }> {
     return fetchJson(`/contracts/tasks/${taskId}`);
   },
