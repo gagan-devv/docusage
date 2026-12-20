@@ -141,6 +141,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
     }
   };
 
+  const activeProviderMeta = providers.find((p) => p.id === activeSetting?.provider);
+  const activeProviderName =
+    activeProviderMeta?.name ||
+    (activeSetting?.provider ? activeSetting.provider.toUpperCase() : "Local");
+  const isProviderReady = activeSetting
+    ? activeSetting.is_configured ?? !(activeSetting.missing_credentials ?? false)
+    : true;
+  const providerStatusLabel =
+    activeSetting?.status_label || (isProviderReady ? "Ready" : "Missing API Key");
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-200">
       <div className="bg-surface border border-border w-full max-w-xl rounded-xl shadow-2xl overflow-hidden text-xs">
@@ -165,6 +175,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
 
         {/* Content */}
         <div className="p-5 space-y-4">
+          {activeSetting && (
+            <div
+              data-testid="active-provider-readiness"
+              className={`p-3 rounded-lg border flex items-start justify-between gap-3 ${
+                isProviderReady
+                  ? "bg-emerald-500/5 border-emerald-500/25"
+                  : "bg-amber-500/10 border-amber-500/30"
+              }`}
+            >
+              <div className="space-y-0.5 min-w-0">
+                <div className="flex items-center space-x-2">
+                  <span className="text-[11px] text-foreground-muted">Active Provider:</span>
+                  <span className="font-semibold text-foreground">{activeProviderName}</span>
+                  {activeSetting.selected_llm && (
+                    <span className="font-mono text-[10px] text-foreground-muted truncate">
+                      ({activeSetting.selected_llm})
+                    </span>
+                  )}
+                </div>
+                {activeSetting.status_reason && (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                    {activeSetting.status_reason}
+                  </p>
+                )}
+              </div>
+              <span
+                className={`shrink-0 inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-mono border ${
+                  isProviderReady
+                    ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
+                    : "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40"
+                }`}
+              >
+                {providerStatusLabel}
+              </span>
+            </div>
+          )}
+
           {statusMsg && (
             <div
               className={`p-3 rounded-md flex items-center space-x-2 text-xs ${

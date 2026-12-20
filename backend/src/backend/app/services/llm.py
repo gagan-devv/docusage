@@ -34,6 +34,10 @@ class LLMUnavailableError(RuntimeError):
     """Raised when no LLM provider is configured or the provider is unreachable."""
 
 
+class ProviderNotConfiguredError(LLMUnavailableError):
+    """Raised when the active LLM provider is unconfigured or missing required credentials."""
+
+
 class LLMResponseError(RuntimeError):
     """Raised when the LLM returns an empty or non-JSON response."""
 
@@ -140,7 +144,7 @@ class HFInferenceService:
         if provider == "openai":
             api_key = active_setting.get("api_key") or _get_active_decrypted_api_key(org_id=org_id)
             if not api_key:
-                raise LLMUnavailableError("OpenAI API key is not configured.")
+                raise ProviderNotConfiguredError("OpenAI API key is not configured.")
             async with httpx.AsyncClient(timeout=30.0) as client:
                 resp = await client.post(
                     "https://api.openai.com/v1/chat/completions",
@@ -165,7 +169,7 @@ class HFInferenceService:
         if provider == "anthropic":
             api_key = active_setting.get("api_key") or _get_active_decrypted_api_key(org_id=org_id)
             if not api_key:
-                raise LLMUnavailableError("Anthropic API key is not configured.")
+                raise ProviderNotConfiguredError("Anthropic API key is not configured.")
             async with httpx.AsyncClient(timeout=30.0) as client:
                 resp = await client.post(
                     "https://api.anthropic.com/v1/messages",
@@ -189,7 +193,7 @@ class HFInferenceService:
         if provider == "gemini":
             api_key = active_setting.get("api_key") or _get_active_decrypted_api_key(org_id=org_id)
             if not api_key:
-                raise LLMUnavailableError("Gemini API key is not configured.")
+                raise ProviderNotConfiguredError("Gemini API key is not configured.")
             normalized_model = re.sub(r"^(?:models/)+", "", (model or "").strip())
             url = (
                 f"https://generativelanguage.googleapis.com/v1beta/models/"
@@ -223,7 +227,7 @@ class HFInferenceService:
                 or ""
             ).strip()
             if not base_url or not is_safe_ollama_url(base_url):
-                raise LLMUnavailableError(
+                raise ProviderNotConfiguredError(
                     "Ollama base URL is missing or disallowed."
                 )
             url = f"{base_url.rstrip('/')}/api/chat"
@@ -249,7 +253,7 @@ class HFInferenceService:
                 data = resp.json()
                 return data["message"]["content"]
 
-        raise LLMUnavailableError(f"Unsupported LLM provider: {provider}")
+        raise ProviderNotConfiguredError(f"Unsupported LLM provider: {provider}")
 
     async def _invoke_hf_provider(
         self,
@@ -261,7 +265,7 @@ class HFInferenceService:
     ) -> Dict[str, Any]:
         """Invoke HuggingFace InferenceClient with retries and fail closed on error."""
         if not self.client:
-            raise LLMUnavailableError(
+            raise ProviderNotConfiguredError(
                 "No LLM provider credentials configured (HF_TOKEN missing)."
             )
 
@@ -374,7 +378,7 @@ class HFInferenceService:
                 temperature=temperature,
             )
 
-        raise LLMUnavailableError(f"Unsupported LLM provider: {provider}")
+        raise ProviderNotConfiguredError(f"Unsupported LLM provider: {provider}")
 
 
 # Global singleton instance

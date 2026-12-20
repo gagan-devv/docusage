@@ -7,7 +7,7 @@ from typing import List, Dict, Any, Optional, Union
 import httpx
 from pydantic import BaseModel, Field
 from src.backend.app.config import settings
-from src.backend.app.services.llm import hf_service
+from src.backend.app.services.llm import ProviderNotConfiguredError, hf_service
 from src.backend.app.services.provider_manager import get_active_setting
 
 logger = logging.getLogger("docusage.crag")
@@ -337,7 +337,7 @@ Grade the retrieval quality of these chunks for this rule."""
             relevant_chunk_indices=final_indices,
             reasoning=str(raw_res.get("reasoning", "Graded by CRAG evaluator"))
         )
-    except CRAGGradingError:
+    except (CRAGGradingError, ProviderNotConfiguredError):
         raise
     except Exception as e:
         logger.error(f"CRAG grader failed closed for '{rule_name}': {e}")
@@ -554,6 +554,8 @@ Audit this covenant against the verified chunks."""
             rationale=str(raw_res.get("rationale", f"Evaluated against {rule_name}")),
             suggested_redline=raw_res.get("suggested_redline")
         )
+    except ProviderNotConfiguredError:
+        raise
     except Exception as e:
         logger.error(f"CRAG auditor failed closed for '{rule_name}': {e}")
         return CRAGFinding(
@@ -711,7 +713,7 @@ async def classify_contract_type(
             "confidence": _clamp_score(res.get("confidence", 0.9), default=0.9),
             "summary": res.get("summary", "Document analyzed")
         }
-    except PolicyClassificationError:
+    except (PolicyClassificationError, ProviderNotConfiguredError):
         raise
     except Exception as e:
         logger.error(f"Policy classification failed: {e}")
@@ -787,7 +789,7 @@ async def refine_findings_with_feedback(
             "risk_score": recalc_risk,
             "counsel_notes": res.get("counsel_notes", "Feedback applied.")
         }
-    except RefinementError:
+    except (RefinementError, ProviderNotConfiguredError):
         raise
     except Exception as e:
         logger.error(f"Refinement failed: {e}")
