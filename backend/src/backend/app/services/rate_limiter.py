@@ -139,11 +139,18 @@ class RateLimiter:
 
     _CONCURRENCY_TTL_SECONDS = 300
     _CONCURRENCY_RETRY_SECONDS = 5
+    _REDIS_RECONNECT_COOLDOWN_SECONDS = 30.0
 
-    def __init__(self, redis_client: Any = None, use_redis: bool = True) -> None:
+    def __init__(
+        self,
+        redis_client: Any = None,
+        use_redis: bool = True,
+        redis_reconnect_cooldown_seconds: float = _REDIS_RECONNECT_COOLDOWN_SECONDS,
+    ) -> None:
         self._redis_client = redis_client
         self._use_redis = use_redis
-        self._redis_init_attempted = redis_client is not None
+        self._redis_reconnect_cooldown_seconds = float(redis_reconnect_cooldown_seconds)
+        self._redis_last_attempt_ts: Optional[float] = None
         self._lock = threading.RLock()
         self._mem_counters: Dict[str, Tuple[int, float]] = {}
         self._mem_concurrency: Dict[str, int] = {}
@@ -153,31 +160,40 @@ class RateLimiter:
         with self._lock:
             self._mem_counters.clear()
             self._mem_concurrency.clear()
+            self._redis_last_attempt_ts = None
 
     def _get_redis(self) -> Any:
         if not self._use_redis:
             return None
         if self._redis_client is not None:
             return self._redis_client
-        if self._redis_init_attempted:
-            return None
-        self._redis_init_attempted = True
-        try:
-            import redis
+        with self._lock:
+            if self._redis_client is not None:
+                return self._redis_client
+            now = time.monotonic()
+            if (
+                self._redis_last_attempt_ts is not None
+                and (now - self._redis_last_attempt_ts) < self._redis_reconnect_cooldown_seconds
+            ):
+                return None
+            self._redis_last_attempt_ts = now
+            try:
+                import redis
 
-            client = redis.Redis(
-                host=settings.redis_host,
-                port=settings.redis_port,
-                password=settings.redis_password or None,
-                socket_connect_timeout=0.5,
-                socket_timeout=0.5,
-                decode_responses=True,
-            )
-            client.ping()
-            self._redis_client = client
-            return self._redis_client
-        except Exception:
-            return None
+                client = redis.Redis(
+                    host=settings.redis_host,
+                    port=settings.redis_port,
+                    password=settings.redis_password or None,
+                    socket_connect_timeout=0.5,
+                    socket_timeout=0.5,
+                    decode_responses=True,
+                )
+                client.ping()
+                self._redis_client = client
+                return self._redis_client
+            except Exception as exc:
+                logger.debug("Redis connection unavailable, using in-memory fallback: %s", exc)
+                return None
 
     def _mem_get_counter(self, key: str, now_ts: float) -> int:
         with self._lock:

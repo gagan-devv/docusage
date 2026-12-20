@@ -262,8 +262,6 @@ async def retriever_node(state: ContractAnalysisState) -> Dict[str, Any]:
                 },
             )
         except Exception as exc:
-            if type(exc).__name__ in ("CircuitOpenError", "RetryExhaustedError"):
-                raise
             is_rate_limit = isinstance(exc, RateLimitExceededError)
             err_msg = str(exc) if is_rate_limit else f"Retrieval failed for rule '{r_name}': {exc}"
             err_code = exc.error_code if is_rate_limit else "RETRIEVAL_ERROR"
@@ -437,8 +435,6 @@ async def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
                 logger.error("Circuit open during refinement: %s", err_msg)
                 return _failed_state(state, err_msg, "CIRCUIT_OPEN", reset_human=True)
             except Exception as exc:
-                if type(exc).__name__ in ("CircuitOpenError", "RetryExhaustedError"):
-                    raise
                 is_rate_limit = isinstance(exc, RateLimitExceededError)
                 err_msg = str(exc) if is_rate_limit else f"Refinement failed: {exc}"
                 err_code = exc.error_code if is_rate_limit else "AUDIT_ERROR"
@@ -457,8 +453,6 @@ async def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
             logger.error("Circuit open during CRAG audit pipeline: %s", err_msg)
             return _failed_state(state, err_msg, "CIRCUIT_OPEN", clear_findings=True)
         except Exception as exc:
-            if type(exc).__name__ in ("CircuitOpenError", "RetryExhaustedError"):
-                raise
             is_rate_limit = isinstance(exc, RateLimitExceededError)
             err_msg = str(exc) if is_rate_limit else f"CRAG audit pipeline failed: {exc}"
             err_code = exc.error_code if is_rate_limit else "AUDIT_ERROR"

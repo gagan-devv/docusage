@@ -16,9 +16,11 @@ from src.backend.app.services.circuit_breaker import (
 )
 from src.backend.app.services.provider_manager import (
     get_active_setting,
+    get_platform_api_key,
     is_safe_ollama_url,
 )
 from src.backend.app.services.rate_limiter import (
+    FundingMode,
     RateLimitContext,
     RateLimitExceededError,
     rate_limiter,
@@ -98,7 +100,7 @@ class HFInferenceService:
 
     @property
     def client(self) -> Optional[InferenceClient]:
-        token = self.token or settings.hf_token or os.environ.get("HF_TOKEN", "")
+        token = self.token or get_platform_api_key("local")
         if self._client is None and token:
             try:
                 self._client = InferenceClient(token=token, timeout=30.0)
@@ -138,6 +140,20 @@ class HFInferenceService:
 
         raise LLMResponseError("Non-JSON response")
 
+    def _resolve_http_api_key(
+        self,
+        provider: str,
+        active_setting: Dict[str, Any],
+        org_id: Optional[str] = None,
+    ) -> str:
+        """Resolve workspace BYOK key or server-side platform env key for HTTP providers."""
+        api_key = str(active_setting.get("api_key") or "").strip()
+        if not api_key and active_setting.get("has_api_key") is not False:
+            api_key = _get_active_decrypted_api_key(org_id=org_id).strip()
+        if not api_key and resolve_funding_mode(active_setting) == FundingMode.PLATFORM:
+            api_key = get_platform_api_key(provider)
+        return api_key
+
     async def _invoke_http_provider(
         self,
         provider: str,
@@ -153,7 +169,7 @@ class HFInferenceService:
         full_system = f"{system_prompt}{JSON_SYSTEM_SUFFIX}"
 
         if provider == "openai":
-            api_key = active_setting.get("api_key") or _get_active_decrypted_api_key(org_id=org_id)
+            api_key = self._resolve_http_api_key(provider, active_setting, org_id=org_id)
             if not api_key:
                 raise ProviderNotConfiguredError("OpenAI API key is not configured.")
             async with httpx.AsyncClient(timeout=30.0) as client:
@@ -178,7 +194,7 @@ class HFInferenceService:
                 return data["choices"][0]["message"]["content"]
 
         if provider == "anthropic":
-            api_key = active_setting.get("api_key") or _get_active_decrypted_api_key(org_id=org_id)
+            api_key = self._resolve_http_api_key(provider, active_setting, org_id=org_id)
             if not api_key:
                 raise ProviderNotConfiguredError("Anthropic API key is not configured.")
             async with httpx.AsyncClient(timeout=30.0) as client:
@@ -202,7 +218,7 @@ class HFInferenceService:
                 return data["content"][0]["text"]
 
         if provider == "gemini":
-            api_key = active_setting.get("api_key") or _get_active_decrypted_api_key(org_id=org_id)
+            api_key = self._resolve_http_api_key(provider, active_setting, org_id=org_id)
             if not api_key:
                 raise ProviderNotConfiguredError("Gemini API key is not configured.")
             normalized_model = re.sub(r"^(?:models/)+", "", (model or "").strip())
@@ -316,7 +332,7 @@ class HFInferenceService:
             except (CircuitOpenError, LLMResponseError, RateLimitExceededError):
                 raise
             except Exception as exc:
-                if is_rate_limit_exceeded_error(exc) or type(exc).__name__ == "RetryExhaustedError":
+                if is_rate_limit_exceeded_error(exc):
                     raise
                 last_error = exc
                 logger.warning(
@@ -398,7 +414,7 @@ class HFInferenceService:
                 except (CircuitOpenError, LLMUnavailableError, LLMResponseError, RateLimitExceededError):
                     raise
                 except Exception as exc:
-                    if is_rate_limit_exceeded_error(exc) or type(exc).__name__ == "RetryExhaustedError":
+                    if is_rate_limit_exceeded_error(exc):
                         raise
                     raise LLMUnavailableError(
                         f"LLM provider '{provider}' failed after retries: {exc}"
