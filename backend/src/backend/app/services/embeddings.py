@@ -108,18 +108,21 @@ def resolve_embedding_config(org_id: Optional[str] = None) -> Dict[str, Any]:
         }
 
     if provider == "gemini":
-        db_api_key = ""
-        try:
-            db_api_key = provider_manager.get_active_decrypted_api_key(org_id=org_id) or ""
-        except Exception as exc:
-            logger.warning("Failed to read decrypted Gemini API key from DB: %s", exc)
+        db_api_key = str(active.get("api_key") or "").strip()
+        if not db_api_key and active.get("has_api_key") is not False:
+            try:
+                db_api_key = (provider_manager.get_active_decrypted_api_key(org_id=org_id) or "").strip()
+            except Exception as exc:
+                logger.warning("Failed to read decrypted Gemini API key from DB: %s", exc)
         funding_mode = resolve_funding_mode(
             active,
             provider="gemini",
             has_api_key=bool(db_api_key) or bool(active.get("has_api_key")),
             api_key=db_api_key,
         )
-        api_key = db_api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
+        api_key = db_api_key
+        if not api_key and funding_mode == FundingMode.PLATFORM:
+            api_key = provider_manager.get_platform_api_key("gemini")
         return {
             "provider": "gemini",
             "model": selected_model or DEFAULT_GEMINI_EMBEDDING_MODEL,
@@ -170,7 +173,7 @@ def _gemini_embed_query(text: str, model: str, api_key: str) -> List[float]:
     except (CircuitOpenError, EmbeddingError, RateLimitExceededError):
         raise
     except Exception as exc:
-        if is_rate_limit_exceeded_error(exc) or type(exc).__name__ == "RetryExhaustedError":
+        if is_rate_limit_exceeded_error(exc):
             raise
         raise EmbeddingError(f"Gemini embedContent request failed: {exc}") from exc
 
@@ -218,7 +221,7 @@ def _gemini_embed_documents(texts: List[str], model: str, api_key: str) -> List[
             except (CircuitOpenError, EmbeddingError, RateLimitExceededError):
                 raise
             except Exception as exc:
-                if is_rate_limit_exceeded_error(exc) or type(exc).__name__ == "RetryExhaustedError":
+                if is_rate_limit_exceeded_error(exc):
                     raise
                 raise EmbeddingError(f"Gemini batchEmbedContents request failed: {exc}") from exc
 

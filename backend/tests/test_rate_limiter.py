@@ -506,3 +506,108 @@ async def test_graph_audit_forwards_user_id_for_per_user_rpm(monkeypatch):
     assert result["error_code"] == "RATE_LIMIT_EXCEEDED"
     assert "Platform rate limit reached (rpm)" in result["failure_reason"]
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "env_var", "env_value", "expected_header", "expected_header_val"),
+    [
+        ("openai", "OPENAI_API_KEY", "sk-plat-openai", "Authorization", "Bearer sk-plat-openai"),
+        ("anthropic", "ANTHROPIC_API_KEY", "sk-plat-ant", "x-api-key", "sk-plat-ant"),
+        ("gemini", "GEMINI_API_KEY", "gk-plat-gem", "x-goog-api-key", "gk-plat-gem"),
+        ("gemini", "GOOGLE_API_KEY", "gk-plat-google", "x-goog-api-key", "gk-plat-google"),
+    ],
+)
+async def test_llm_platform_mode_uses_server_env_key(
+    monkeypatch, provider, env_var, env_value, expected_header, expected_header_val
+):
+    for var in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv(env_var, env_value)
+
+    captured = {}
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            if provider == "openai":
+                return {"choices": [{"message": {"content": '{"ok": true}'}}]}
+            if provider == "anthropic":
+                return {"content": [{"text": '{"ok": true}'}]}
+            return {"candidates": [{"content": {"parts": [{"text": '{"ok": true}'}]}}]}
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            captured["url"] = url
+            captured["headers"] = headers or {}
+            return FakeResponse()
+
+    monkeypatch.setattr("src.backend.app.services.llm.httpx.AsyncClient", FakeAsyncClient)
+    monkeypatch.setattr(
+        "src.backend.app.services.llm.get_active_setting",
+        AsyncMock(
+            return_value={
+                "provider": provider,
+                "selected_llm": "test-model",
+                "has_api_key": False,
+                "funding_mode": "platform",
+            }
+        ),
+    )
+
+    service = HFInferenceService()
+    res = await service.generate_json("sys", "user", org_id="ws-plat-env")
+    assert res == {"ok": True}
+    assert captured["headers"][expected_header] == expected_header_val
+
+
+def test_redis_reconnect_after_cooldown(monkeypatch):
+    import sys
+    import types
+
+    clock = {"now": 100.0}
+    monkeypatch.setattr("src.backend.app.services.rate_limiter.time.monotonic", lambda: clock["now"])
+
+    ping_calls = {"count": 0}
+    state = {"healthy": False}
+
+    class FakeRedisClient:
+        def ping(self):
+            ping_calls["count"] += 1
+            if not state["healthy"]:
+                raise ConnectionError("redis down")
+            return True
+
+    fake_redis_mod = types.ModuleType("redis")
+    fake_redis_mod.Redis = lambda **kwargs: FakeRedisClient()
+    monkeypatch.setitem(sys.modules, "redis", fake_redis_mod)
+
+    limiter = RateLimiter(use_redis=True, redis_reconnect_cooldown_seconds=30.0)
+
+    # First call fails and enters cooldown
+    assert limiter._get_redis() is None
+    assert ping_calls["count"] == 1
+
+    # Within cooldown (<30s), does not retry even if Redis is now healthy
+    state["healthy"] = True
+    clock["now"] = 115.0
+    assert limiter._get_redis() is None
+    assert ping_calls["count"] == 1
+
+    # After cooldown (>=30s), retries and reconnects
+    clock["now"] = 131.0
+    client = limiter._get_redis()
+    assert client is not None
+    assert ping_calls["count"] == 2
+
+

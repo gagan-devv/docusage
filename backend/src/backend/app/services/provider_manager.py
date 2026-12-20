@@ -63,20 +63,28 @@ _PLATFORM_KEY_ENV_VARS: Dict[str, tuple[str, ...]] = {
     "openai": ("OPENAI_API_KEY",),
     "anthropic": ("ANTHROPIC_API_KEY",),
     "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "local": ("HF_TOKEN",),
 }
 
 
-def _has_platform_api_key(provider: str) -> bool:
-    """Return True if a platform-level API key is configured for the cloud provider."""
-    for env_var in _PLATFORM_KEY_ENV_VARS.get(provider, ()):
+def get_platform_api_key(provider: str) -> str:
+    """Return the server-side platform API key for the given provider, or '' if unset."""
+    normalized = (provider or "").strip().lower()
+    for env_var in _PLATFORM_KEY_ENV_VARS.get(normalized, ()):
         setting_val = getattr(settings, env_var.lower(), None)
         if setting_val is not None:
             raw = setting_val.get_secret_value() if hasattr(setting_val, "get_secret_value") else str(setting_val)
             if raw.strip():
-                return True
-        if os.environ.get(env_var, "").strip():
-            return True
-    return False
+                return raw.strip()
+        env_val = os.environ.get(env_var, "").strip()
+        if env_val:
+            return env_val
+    return ""
+
+
+def _has_platform_api_key(provider: str) -> bool:
+    """Return True if a platform-level API key is configured for the cloud provider."""
+    return bool(get_platform_api_key(provider))
 
 
 def evaluate_provider_readiness(
