@@ -74,6 +74,7 @@ def test_retrievers_decode_pgvector_strings_and_arrays_and_raise_on_db_error(
     monkeypatch.setattr(rag_mod, "get_db_connection", lambda: conn)
     monkeypatch.setattr(rag_mod, "release_db_connection", lambda c: None)
     monkeypatch.setattr(rag_mod, "get_embedding_model", lambda: embedder)
+    monkeypatch.setattr(rag_mod, "get_active_embedding_model", lambda org_id=None: "local:all-mpnet-base-v2")
 
     chunks = retrieve_relevant_chunks_with_metadata(query, contract_id, top_k=3)
     assert len(chunks) == 3

@@ -150,6 +150,51 @@ class HumanReviewRequest(BaseModel):
     action: Literal["approve", "reject", "revise"]
     feedback: Optional[str] = None
 
+async def _enqueue_or_run_ingestion(contract_id: str, file_path: str) -> tuple[Optional[str], str]:
+    """Enqueue Celery ingestion task, falling back to synchronous ingestion if broker is unavailable."""
+    from src.backend.app.services.contracts import update_contract_ingestion_state
+
+    try:
+        from src.backend.worker.tasks import ingest_contract_task
+        async_result = ingest_contract_task.delay(contract_id, file_path)
+        task_id = getattr(async_result, "id", None)
+        ingestion_status = "queued"
+        await update_contract_ingestion_state(
+            contract_id,
+            ingestion_status=ingestion_status,
+            task_id=task_id,
+            ingestion_error=None,
+        )
+        return task_id, ingestion_status
+    except Exception:
+        try:
+            from src.backend.worker.tasks import ingest_contract
+            ingest_contract(contract_id, file_path)
+            ingestion_status = "completed"
+            await update_contract_ingestion_state(
+                contract_id,
+                ingestion_status=ingestion_status,
+                task_id=None,
+                ingestion_error=None,
+            )
+            return None, ingestion_status
+        except Exception as exc:
+            err_msg = str(exc).strip() or type(exc).__name__
+            try:
+                await update_contract_ingestion_state(
+                    contract_id,
+                    ingestion_status="failed",
+                    task_id=None,
+                    ingestion_error=err_msg,
+                )
+            except Exception:
+                pass
+            raise HTTPException(
+                status_code=503,
+                detail="Contract ingestion service unavailable",
+            )
+
+
 @router.post("/upload", response_model=ContractResponse)
 async def upload_contract(file: UploadFile = File(...), user: CurrentUser = Depends(get_current_user)):
     raw_filename = os.path.basename(file.filename or "")
@@ -214,46 +259,7 @@ async def upload_contract(file: UploadFile = File(...), user: CurrentUser = Depe
         task_id=None,
     )
 
-    from src.backend.app.services.contracts import update_contract_ingestion_state
-    task_id = None
-    ingestion_status = "pending"
-    try:
-        from src.backend.worker.tasks import ingest_contract_task
-        async_result = ingest_contract_task.delay(contract.id, file_path)
-        task_id = getattr(async_result, "id", None)
-        ingestion_status = "queued"
-        await update_contract_ingestion_state(
-            contract.id,
-            ingestion_status=ingestion_status,
-            task_id=task_id,
-            ingestion_error=None,
-        )
-    except Exception:
-        try:
-            from src.backend.worker.tasks import ingest_contract
-            ingest_contract(contract.id, file_path)
-            ingestion_status = "completed"
-            await update_contract_ingestion_state(
-                contract.id,
-                ingestion_status=ingestion_status,
-                task_id=None,
-                ingestion_error=None,
-            )
-        except Exception as exc:
-            err_msg = str(exc).strip() or type(exc).__name__
-            try:
-                await update_contract_ingestion_state(
-                    contract.id,
-                    ingestion_status="failed",
-                    task_id=None,
-                    ingestion_error=err_msg,
-                )
-            except Exception:
-                pass
-            raise HTTPException(
-                status_code=503,
-                detail="Contract ingestion service unavailable",
-            )
+    task_id, ingestion_status = await _enqueue_or_run_ingestion(contract.id, file_path)
 
     contract.task_id = task_id
     contract.ingestion_status = ingestion_status
@@ -309,51 +315,14 @@ async def retry_contract_ingestion(contract_id: str = Depends(get_editable_contr
     if not contract:
         raise HTTPException(status_code=404, detail="Contract not found")
 
-    task_id = None
-    ingestion_status = "queued"
     await update_contract_ingestion_state(
         contract.id,
-        ingestion_status=ingestion_status,
+        ingestion_status="queued",
         task_id=None,
         ingestion_error=None,
     )
 
-    try:
-        from src.backend.worker.tasks import ingest_contract_task
-        async_result = ingest_contract_task.delay(contract.id, contract.file_path)
-        task_id = getattr(async_result, "id", None)
-        await update_contract_ingestion_state(
-            contract.id,
-            ingestion_status=ingestion_status,
-            task_id=task_id,
-            ingestion_error=None,
-        )
-    except Exception:
-        try:
-            from src.backend.worker.tasks import ingest_contract
-            ingest_contract(contract.id, contract.file_path)
-            ingestion_status = "completed"
-            await update_contract_ingestion_state(
-                contract.id,
-                ingestion_status=ingestion_status,
-                task_id=None,
-                ingestion_error=None,
-            )
-        except Exception as exc:
-            err_msg = str(exc).strip() or type(exc).__name__
-            try:
-                await update_contract_ingestion_state(
-                    contract.id,
-                    ingestion_status="failed",
-                    task_id=None,
-                    ingestion_error=err_msg,
-                )
-            except Exception:
-                pass
-            raise HTTPException(
-                status_code=503,
-                detail="Contract ingestion service unavailable",
-            )
+    task_id, ingestion_status = await _enqueue_or_run_ingestion(contract.id, contract.file_path)
 
     updated = await get_contract(contract.id)
     if updated:

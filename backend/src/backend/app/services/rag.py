@@ -17,7 +17,7 @@ from src.backend.app.services.embeddings import (
     get_active_embedding_model,
     get_local_embedding_model,
 )
-from src.backend.app.utils.db import get_db_connection, release_db_connection
+from src.backend.app.utils.db import get_db_connection, get_guarded_cursor, release_db_connection
 from src.backend.app.utils.metrics import rag_search_duration_seconds
 
 try:
@@ -159,7 +159,7 @@ def retrieve_relevant_chunks_with_metadata(
     try:
         conn = get_db_connection()
         _safe_register_vector(conn)
-        cursor = conn.cursor()
+        cursor = get_guarded_cursor(conn)
 
         resolved_org_id = org_id or _resolve_contract_org_id(cursor, valid_uuid)
         active_model = get_active_embedding_model(org_id=resolved_org_id)
