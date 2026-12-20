@@ -327,4 +327,70 @@ describe("API Client, Clerk Bearer Injection, X-Org-Id & Fail-Closed Flows", () 
       else process.env.ENVIRONMENT = prevEnv;
     }
   });
+
+  it("latches auth-unavailable after waitForAuthReady timeout so subsequent calls do not stall, and resets when Clerk loads", async () => {
+    let requestCount = 0;
+    let capturedAuthHeader: string | null = null;
+
+    router.get("/auth/me", (req) => {
+      requestCount += 1;
+      capturedAuthHeader = req.headers.get("Authorization");
+      if (capturedAuthHeader !== "Bearer recovered-clerk-jwt") {
+        return { status: 401, json: { detail: "Not authenticated" } };
+      }
+      return {
+        status: 200,
+        json: {
+          user: {
+            id: "u-3",
+            email: "recovered@acme.com",
+            name: "Recovered User",
+            org_id: "org-1",
+            role: "Counsel",
+            priority: 50,
+            is_admin: false,
+            is_personal_workspace: true,
+          },
+        },
+      };
+    });
+
+    mockUseAuth.mockReturnValue({
+      getToken: vi.fn().mockResolvedValue(null),
+      isLoaded: false,
+      isSignedIn: false,
+    });
+
+    const { rerender } = render(<AuthTokenBridge />);
+
+    // First call hits the timeout once
+    const t0 = Date.now();
+    await expect(api.getMe()).rejects.toThrow(/401/);
+    const firstElapsed = Date.now() - t0;
+    expect(firstElapsed).toBeGreaterThanOrEqual(120);
+    expect(requestCount).toBe(1);
+
+    // Re-rendering AuthTokenBridge while still unloaded must not clear the latch
+    rerender(<AuthTokenBridge />);
+
+    // Subsequent call must not stall for another timeout
+    const t1 = Date.now();
+    await expect(api.getMe()).rejects.toThrow(/401/);
+    const secondElapsed = Date.now() - t1;
+    expect(secondElapsed).toBeLessThan(80);
+    expect(requestCount).toBe(2);
+
+    // Once Clerk loads and delivers a valid token getter, the latch resets
+    mockUseAuth.mockReturnValue({
+      getToken: vi.fn().mockResolvedValue("recovered-clerk-jwt"),
+      isLoaded: true,
+      isSignedIn: true,
+    });
+    rerender(<AuthTokenBridge />);
+
+    const me = await api.getMe();
+    expect(requestCount).toBe(3);
+    expect(capturedAuthHeader).toBe("Bearer recovered-clerk-jwt");
+    expect(me.user.name).toBe("Recovered User");
+  });
 });

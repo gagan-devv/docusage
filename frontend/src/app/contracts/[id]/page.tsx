@@ -78,7 +78,11 @@ export default function ContractReviewPage() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [selectedClauseId, setSelectedClauseId] = useState<string | null>(null);
   const [activeCitationQuote, setActiveCitationQuote] = useState<string | null>(null);
-  const [notice, setNotice] = useState<{ msg: string; type: "success" | "error" | "info" } | null>(null);
+  const [notice, setNotice] = useState<{
+    msg: string;
+    type: "success" | "error" | "info";
+    source?: "policy" | "contract" | "graph" | "action";
+  } | null>(null);
   const [isGrantModalOpen, setIsGrantModalOpen] = useState(false);
   const [mobileTab, setMobileTab] = useState<ReviewerViewTab>("document");
   const [retryingIngestion, setRetryingIngestion] = useState(false);
@@ -148,7 +152,7 @@ export default function ContractReviewPage() {
           setSelectedPolicyId((prev) =>
             prev !== null && list.some((p) => p.id === prev) ? prev : list[0].id
           );
-          setNotice((prev) => (prev?.type === "error" ? null : prev));
+          setNotice((prev) => (prev?.type === "error" && prev.source === "policy" ? null : prev));
         } else {
           setPolicies([]);
           setSelectedPolicyId(null);
@@ -178,7 +182,7 @@ export default function ContractReviewPage() {
         if (c && c.id) {
           setContract(c);
           setContractError(null);
-          setNotice((prev) => (prev?.type === "error" ? null : prev));
+          setNotice((prev) => (prev?.type === "error" && prev.source === "contract" ? null : prev));
         } else {
           setContract(null);
           setContractError("Contract not found.");
@@ -317,6 +321,7 @@ export default function ContractReviewPage() {
           setNotice({
             msg: err?.message || "Failed to initialize AI compliance analysis.",
             type: "error",
+            source: "graph",
           });
         }
       }

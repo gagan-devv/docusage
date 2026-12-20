@@ -28,6 +28,7 @@ const AUTH_READY_TIMEOUT_MS =
   typeof process !== "undefined" && process.env.NODE_ENV === "test" ? 150 : 4000;
 
 let authReadyResolved = false;
+let authUnavailable = false;
 let resolveAuthReady: (() => void) | null = null;
 let authReadyPromise: Promise<void> = createAuthReadyPromise();
 
@@ -43,6 +44,9 @@ function createAuthReadyPromise(): Promise<void> {
 
 export function resetAuthTokenReadiness(): void {
   authTokenGetter = null;
+  if (authUnavailable) {
+    return;
+  }
   if (authReadyResolved) {
     authReadyPromise = createAuthReadyPromise();
   }
@@ -51,14 +55,16 @@ export function resetAuthTokenReadiness(): void {
 export function setAuthTokenGetter(getter: TokenGetter | null): void {
   authTokenGetter = getter;
   if (getter) {
+    authUnavailable = false;
     resolveAuthReady?.();
   } else {
+    authUnavailable = false;
     resetAuthTokenReadiness();
   }
 }
 
 async function waitForAuthReady(): Promise<void> {
-  if (typeof window === "undefined" || authReadyResolved) {
+  if (typeof window === "undefined" || authReadyResolved || authUnavailable) {
     return;
   }
   let timerId: ReturnType<typeof setTimeout> | undefined;
@@ -67,6 +73,7 @@ async function waitForAuthReady(): Promise<void> {
       authReadyPromise,
       new Promise<void>((resolve) => {
         timerId = setTimeout(() => {
+          authUnavailable = true;
           resolveAuthReady?.();
           resolve();
         }, AUTH_READY_TIMEOUT_MS);
