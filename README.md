@@ -1,16 +1,16 @@
 # Docusage ⚖️
 
-**Autonomous Multi-Agent Contract Compliance & Policy Governance Engine with Checkpointed Human-in-the-Loop Arbitration, Passwordless Email+OTP, and Hierarchical Seniority-Based RBAC**
+**Autonomous Multi-Agent Contract Compliance & Policy Governance Engine with Checkpointed Human-in-the-Loop Arbitration, Clerk JWKS Authentication, Organization Invitations, and Hierarchical Seniority-Based RBAC**
 
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.109+-009688.svg?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 [![Next.js](https://img.shields.io/badge/Next.js-16.3-black.svg?logo=next.js&logoColor=white)](https://nextjs.org)
 [![LangGraph](https://img.shields.io/badge/LangGraph-1.2+_Multi--Agent_CRAG-orange.svg)](https://github.com/langchain-ai/langgraph)
 [![HuggingFace](https://img.shields.io/badge/HuggingFace-Llama--3.3--70B_%26_Qwen2.5--72B-FFD21E.svg?logo=huggingface&logoColor=black)](https://huggingface.co)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15_pgvector-336791.svg?logo=postgresql&logoColor=white)](https://github.com/pgvector/pgvector)
-[![Resend](https://img.shields.io/badge/Resend-Email_OTP_Delivery-black.svg)](https://resend.com)
+[![Clerk](https://img.shields.io/badge/Clerk-JWKS_Auth_%26_Sessions-6C47FF.svg?logo=clerk&logoColor=white)](https://clerk.com)
 [![Celery](https://img.shields.io/badge/Celery-5.3-37814A.svg?logo=celery&logoColor=white)](https://docs.celeryq.dev)
 [![Docker](https://img.shields.io/badge/Docker-Compose_Ready-2496ED.svg?logo=docker&logoColor=white)](https://www.docker.com)
-[![Tests](https://img.shields.io/badge/Tests-72_Pytest_%26_23_Vitest_Passing-brightgreen.svg)](#testing--verification)
+[![Tests](https://img.shields.io/badge/Tests-127_Pytest_%26_29_Vitest_Passing-brightgreen.svg)](#testing--verification)
 
 ---
 
@@ -97,12 +97,12 @@ Combining **LangGraph 1.2+** multi-agent state machines, **Corrective RAG (CRAG)
   - **File Upload Limits**: Whitelists extensions (`.pdf`, `.docx`, `.txt`) and caps upload sizes at 25MB.
   - **Prometheus Route Normalization**: Endpoints mapped to route templates (`endpoint=route.path` or `"unmatched"`) preventing metric cardinality DoS.
   - **CORS Hardening**: Explicit allowed origins configured via `CORS_ORIGINS` (disallowing `*` with credentials).
-  - **Production Secret Validation**: Raises `RuntimeError` on startup in production if `JWT_SECRET` or `SECRET_KEY` is missing.
+  - **Production Secret & Auth Fail-Closed Validation**: Raises `RuntimeError` on startup in production if `SECRET_KEY` is missing for HKDF-SHA256 vault encryption, and `verify_clerk_token` fails closed if `CLERK_ISSUER` or JWKS configuration is absent.
 
-- **Passwordless Authentication & Token Family Rotation**:
-  - One-Time Password (OTP) generation and email delivery powered by **Resend**.
-  - Dual tokens: **30-minute Access JWT** and **7-day Refresh JWT**.
-  - Token family rotation with automatic invalidation upon reuse (replay attack detection).
+- **Clerk JWKS Authentication & Organization Invitations**:
+  - RS256 Clerk session JWT verification via `PyJWKClient` against `CLERK_JWKS_URL` (or `{CLERK_ISSUER}/.well-known/jwks.json`), validating `exp`, `iat`, `sub`, `iss`, optional `aud`, and `azp` (`CLERK_AUTHORIZED_PARTIES`).
+  - Automatic user and personal workspace provisioning (`Owner`, priority `100`) on first authenticated request or via Svix-verified Clerk webhooks (`POST /auth/webhooks/clerk`).
+  - Multi-workspace switching via `X-Org-Id` header and role-assigned organization invitations (`organization_invitations` with SHA-256 `token_hash` and optional seniority overrides).
 
 - **Multi-Provider AI Model Manager & AES-256 Vault**:
   - Dynamic runtime provider selection: **Hugging Face Serverless Inference**, **Local Ollama**, **OpenAI**, **Anthropic**, and **Google Gemini**.
@@ -135,25 +135,25 @@ docusage/
 │   │   ├── app/
 │   │   │   ├── main.py            # FastAPI entry point, lifespan, CORS, metrics
 │   │   │   ├── config.py          # Pydantic BaseSettings environment config
-│   │   │   ├── routes/            # auth, admin, contracts, policies, settings, metrics
-│   │   │   ├── services/          # auth, rbac, crag, contracts, policies, export, provider_manager
+│   │   │   ├── routes/            # auth, admin, orgs, contracts, policies, settings, metrics
+│   │   │   ├── services/          # auth, rbac, orgs, crag, rag, llm, contracts, policies, export, provider_manager
 │   │   │   ├── models/            # Pydantic request/response schemas
-│   │   │   └── utils/             # jwt, security (AES-256), db, logging, metrics, tracking
+│   │   │   └── utils/             # jwt (Clerk JWKS), security (HKDF + AES-256), db, logging, metrics, tracking
 │   │   └── worker/
 │   │       ├── celery_app.py      # Celery broker & result backend initialization
 │   │       └── tasks.py           # Ingestion tasks (chunking, embeddings, path checks)
-│   └── tests/                     # 67 Pytest test suites (unit, property, CRAG, SSRF, RBAC)
+│   └── tests/                     # 127 Pytest tests (unit, property, CRAG, SSRF, RBAC, checkpointer)
 │
 ├── frontend/                      # Next.js 16 (App Router) TypeScript Client
 │   ├── Dockerfile                 # Production Next.js multi-stage container
-│   ├── package.json               # Next.js 16, React 19, Tailwind, Vitest
+│   ├── package.json               # Next.js 16, React 18, Tailwind, Vitest
 │   ├── tailwind.config.ts         # Titanium & Zinc theme design tokens
 │   ├── src/
-│   │   ├── app/                   # App Router pages (/login, /contracts, /policies, /admin/roles, /evals)
+│   │   ├── app/                   # App Router pages (/login, /signup, /logout, /invite/[token], /contracts, /policies, /admin/roles, /evals, /profile, /settings)
 │   │   ├── components/            # Reviewer, DecisionDock, AccessGrantModal, SettingsModal
 │   │   ├── lib/                   # Typed API client (api.ts) & helpers
 │   │   └── types/                 # TypeScript data contracts
-│   └── tests/                     # 18 Vitest unit tests & workflows
+│   └── tests/                     # 29 Vitest unit/flow tests across 10 suites
 │
 ├── scripts/
 │   ├── setup_db.sql               # PostgreSQL pgvector schema, roles, members, grants, seed
@@ -266,12 +266,15 @@ cp .env.example .env
 | `CELERY_BROKER_URL` | `redis://localhost:6379/0` | Celery broker connection string |
 | `CELERY_RESULT_BACKEND` | `redis://localhost:6379/0` | Celery result backend connection string |
 | `EMBEDDING_MODEL_NAME` | `sentence-transformers/all-mpnet-base-v2` | SentenceTransformers model for dense embeddings |
-| `RESEND_API_KEY` | `your_resend_api_key` | Resend API key for passwordless email OTP |
-| `RESEND_FROM_EMAIL` | `Docusage Security <onboarding@resend.dev>` | Email sender identity |
-| `DOCUSAGE_ENV` | `development` | Environment mode (`development` or `production`) |
-| `SECRET_KEY` | `dev-master-encryption-key-32bytes-secret!` | AES-256 master key for Vault storage |
-| `JWT_SECRET` | `dev-secure-jwt-secret-key-2026-production!` | Secret signing key for Access and Refresh JWTs |
-| `ENABLE_DEV_OTP` | `true` | Exposes `dev_otp` in response (disabled in production) |
+| `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` | `pk_test_...` | Clerk publishable key for Next.js frontend |
+| `CLERK_SECRET_KEY` | `sk_test_...` | Clerk Backend API secret key for user metadata lookup |
+| `CLERK_ISSUER` | `https://...clerk.accounts.dev` | Expected Clerk JWT issuer (`iss`) claim |
+| `CLERK_JWKS_URL` | `""` | Optional explicit JWKS URL (defaults to `{CLERK_ISSUER}/.well-known/jwks.json`) |
+| `CLERK_AUTHORIZED_PARTIES` | `http://localhost:3000,http://127.0.0.1:3000` | Comma-separated allowed `azp` origins for Clerk session JWTs |
+| `CLERK_AUDIENCE` | `""` | Optional expected `aud` claim for Clerk JWT verification |
+| `CLERK_WEBHOOK_SECRET` | `""` | Svix signing secret (`whsec_...`) for `/auth/webhooks/clerk` |
+| `DOCUSAGE_ENV` | `development` | Environment mode (`development`, `test`, or `production`) |
+| `SECRET_KEY` | `generate_a_secure_32_byte_random_string` | Master secret for HKDF-SHA256 / AES-256 Vault encryption |
 | `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Comma-separated list of allowed CORS origins |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Default local Ollama server address |
 
@@ -281,30 +284,33 @@ cp .env.example .env
 
 All requests modifying or accessing documents, policies, and settings require an `Authorization: Bearer <access_token>` header unless explicitly noted.
 
-### 1. Authentication & Profile (`/auth`)
+### 1. Authentication, Profile & Clerk Webhooks (`/auth`)
 | Method | Endpoint | Auth Required | Description |
 |---|---|---|---|
-| `POST` | `/auth/otp/request` | No | Dispatches a 6-digit OTP to user's email via Resend |
-| `POST` | `/auth/otp/verify` | No | Validates OTP, handles sign-up metadata, and issues 30-min Access Token & 7-day Refresh Token |
-| `POST` | `/auth/refresh` | No | Exchanges refresh token for new token pair with family rotation |
-| `POST` | `/auth/logout` | Yes (User) | Invalidates active refresh token session on the backend |
-| `GET` | `/auth/me` | Yes (User) | Returns current user profile, organization role, and seniority priority |
-| `GET` | `/auth/profile` | Yes (User) | Fetches complete executive profile, jurisdictions, and audit preferences |
-| `PUT` | `/auth/profile` | Yes (User) | Updates user profile metadata, department, phone, bio, and preferences |
-| `GET` | `/auth/sessions` | Yes (User) | Lists active login sessions, IP addresses, and user agent metadata |
-| `POST` | `/auth/sessions/revoke` | Yes (User) | Revokes a specific device session by token family ID |
-| `POST` | `/auth/sessions/revoke-all` | Yes (User) | Terminates all active sessions across all devices |
+| `GET` | `/auth/me` | Yes (Clerk JWT) | Returns current user profile, active workspace (`X-Org-Id`), role, and seniority priority |
+| `GET` | `/auth/profile` | Yes (Clerk JWT) | Fetches complete executive profile, jurisdictions, and audit preferences |
+| `PUT` | `/auth/profile` | Yes (Clerk JWT) | Updates user profile metadata, department, phone, bio, and preferences |
+| `POST` | `/auth/webhooks/clerk` | Svix Signature | Handles Clerk `user.created`, `user.updated`, and `user.deleted` lifecycle webhooks |
 
-### 2. Organization Administration & RBAC (`/admin`)
+### 2. Workspaces, Invitations & RBAC (`/orgs`, `/invitations`, `/admin`)
 | Method | Endpoint | Auth Required | Description |
 |---|---|---|---|
+| `GET` | `/orgs` | Yes (User) | Lists workspaces the current user belongs to |
+| `POST` | `/orgs` | Yes (User) | Creates a new organization workspace with default roles and policies |
+| `GET` | `/admin/org/invitations` | Yes (Admin) | Lists organization invitations |
+| `POST` | `/admin/org/invitations` | Yes (Admin) | Creates an email + role invitation with a shareable token |
+| `DELETE` | `/admin/org/invitations/{invite_id}` | Yes (Admin) | Revokes a pending organization invitation |
+| `GET` | `/invitations/pending` | Yes (User) | Lists pending invitations matching the current user's email |
+| `GET` | `/invitations/{token}` | No | Public preview of an invitation's organization and assigned role |
+| `POST` | `/invitations/id/{invite_id}/accept` | Yes (User) | Accepts a pending invitation by ID |
+| `POST` | `/invitations/{token}/accept` | Yes (User) | Accepts a pending invitation via shareable token |
 | `GET` | `/admin/org/roles` | Yes (Admin) | Lists organization roles and numerical priority rankings ($1-100$) |
 | `PUT` | `/admin/org/roles/{role_id}` | Yes (Admin) | Updates role seniority priority ranking or description |
 | `GET` | `/admin/org/members` | Yes (Admin) | Lists employees with effective seniority and overrides |
 | `PUT` | `/admin/org/members/{user_id}` | Yes (Admin) | Reassigns employee role or custom priority override |
 | `GET` | `/admin/contracts/{contract_id}/grants` | Yes (View Access) | Lists active access delegation grants for a contract |
-| `POST` | `/admin/contracts/{contract_id}/grants` | Yes (Admin) | Grants explicit contract access to a junior employee |
-| `DELETE` | `/admin/contracts/{contract_id}/grants/{user_id}` | Yes (Admin) | Revokes explicit contract access from an employee |
+| `POST` | `/admin/contracts/{contract_id}/grants` | Yes (View/Grant Auth) | Grants explicit contract access to a junior employee |
+| `DELETE` | `/admin/contracts/{contract_id}/grants/{target_user_id}` | Yes (Revoke Auth) | Revokes explicit contract access from an employee |
 
 ### 3. Contract Governance & Ingestion (`/contracts`)
 | Method | Endpoint | Auth Required | Description |
@@ -352,8 +358,8 @@ All requests modifying or accessing documents, policies, and settings require an
 The codebase maintains comprehensive test suites covering unit logic, property-based invariants, security guards, and frontend workflows:
 
 ```bash
-# 1. Run all deterministic offline backend test suites
-.venv/bin/pytest -c pytest.ini -m "not integration" -v
+# 1. Run all deterministic offline backend test suites (127 tests)
+pytest -c pytest.ini -m "not integration" -q
 
 # 2. Run property-based invariant suites (Hypothesis)
 uv run pytest backend/tests/test_properties.py backend/tests/test_rbac_properties.py -v
@@ -364,11 +370,11 @@ uv run pytest backend/tests/test_security_and_settings.py -v
 # 4. Run export resilience suite (ReportLab XML injection)
 uv run pytest backend/tests/test_export.py -v
 
-# 5. Run frontend Vitest test suites (23 tests across 7 suites)
+# 5. Run frontend Vitest test suites (29 tests across 10 suites)
 cd frontend && npm test -- --run
 
-# 6. Run Next.js production build verification (13 routes compiled)
-cd frontend && npm run build
+# 6. Run frontend TypeScript check & Next.js production build verification
+cd frontend && npx tsc --noEmit && npm run build
 ```
 
 ---
