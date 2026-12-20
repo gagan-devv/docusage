@@ -9,6 +9,11 @@ import httpx
 from huggingface_hub import InferenceClient
 
 from src.backend.app.config import settings
+from src.backend.app.services.circuit_breaker import (
+    CircuitOpenError,
+    get_circuit_breaker,
+    is_rate_limit_exceeded_error,
+)
 from src.backend.app.services.provider_manager import (
     get_active_setting,
     is_safe_ollama_url,
@@ -280,40 +285,39 @@ class HFInferenceService:
         )
 
         last_error: Optional[Exception] = None
+        breaker = get_circuit_breaker("llm")
         for current_model in target_models:
-            for attempt in range(2):
-                try:
-                    logger.info(
-                        "Invoking HF LLM (%s) attempt %s", current_model, attempt + 1
-                    )
-                    messages = [
-                        {
-                            "role": "system",
-                            "content": f"{system_prompt}{JSON_SYSTEM_SUFFIX}",
-                        },
-                        {"role": "user", "content": user_prompt},
-                    ]
-                    response = self.client.chat_completion(
-                        messages=messages,
-                        model=current_model,
-                        max_tokens=max_tokens,
-                        temperature=temperature,
-                    )
-                    raw_content = response.choices[0].message.content
-                    if not raw_content:
-                        raise LLMResponseError("Non-JSON response")
-                    return self._extract_json(raw_content)
-                except LLMResponseError:
+            try:
+                logger.info("Invoking HF LLM (%s)", current_model)
+                messages = [
+                    {
+                        "role": "system",
+                        "content": f"{system_prompt}{JSON_SYSTEM_SUFFIX}",
+                    },
+                    {"role": "user", "content": user_prompt},
+                ]
+                response = breaker.call(
+                    self.client.chat_completion,
+                    messages=messages,
+                    model=current_model,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                )
+                raw_content = response.choices[0].message.content
+                if not raw_content:
+                    raise LLMResponseError("Non-JSON response")
+                return self._extract_json(raw_content)
+            except (CircuitOpenError, LLMResponseError):
+                raise
+            except Exception as exc:
+                if is_rate_limit_exceeded_error(exc):
                     raise
-                except Exception as exc:
-                    last_error = exc
-                    logger.warning(
-                        "HF LLM error on model %s (attempt %s): %s",
-                        current_model,
-                        attempt + 1,
-                        exc,
-                    )
-                    await asyncio.sleep(1.0 * (attempt + 1))
+                last_error = exc
+                logger.warning(
+                    "HF LLM error on model %s: %s",
+                    current_model,
+                    exc,
+                )
 
         raise LLMUnavailableError(
             f"All HF LLM inference attempts failed: {last_error}"
@@ -339,35 +343,31 @@ class HFInferenceService:
 
         if provider in ("openai", "anthropic", "gemini", "ollama"):
             target_model = model or active_setting.get("selected_llm") or self.default_model
-            last_error: Optional[Exception] = None
-            for attempt in range(2):
-                try:
-                    raw_content = await self._invoke_http_provider(
-                        provider=provider,
-                        model=target_model,
-                        system_prompt=system_prompt,
-                        user_prompt=user_prompt,
-                        max_tokens=max_tokens,
-                        temperature=temperature,
-                        active_setting=active_setting,
-                        org_id=org_id,
-                    )
-                    return self._extract_json(raw_content)
-                except (LLMUnavailableError, LLMResponseError):
+            breaker = get_circuit_breaker("llm")
+
+            async def _invoke_and_parse() -> Dict[str, Any]:
+                raw_content = await self._invoke_http_provider(
+                    provider=provider,
+                    model=target_model,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    active_setting=active_setting,
+                    org_id=org_id,
+                )
+                return self._extract_json(raw_content)
+
+            try:
+                return await breaker.acall(_invoke_and_parse)
+            except (CircuitOpenError, LLMUnavailableError, LLMResponseError):
+                raise
+            except Exception as exc:
+                if is_rate_limit_exceeded_error(exc):
                     raise
-                except Exception as exc:
-                    last_error = exc
-                    logger.warning(
-                        "Provider %s error on model %s (attempt %s): %s",
-                        provider,
-                        target_model,
-                        attempt + 1,
-                        exc,
-                    )
-                    await asyncio.sleep(1.0 * (attempt + 1))
-            raise LLMUnavailableError(
-                f"LLM provider '{provider}' failed after retries: {last_error}"
-            )
+                raise LLMUnavailableError(
+                    f"LLM provider '{provider}' failed after retries: {exc}"
+                ) from exc
 
         if provider == "local":
             return await self._invoke_hf_provider(

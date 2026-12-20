@@ -7,6 +7,10 @@ import numpy as np
 from sentence_transformers import SentenceTransformer
 
 from src.backend.app.config import settings
+from src.backend.app.services.circuit_breaker import (
+    CircuitOpenError,
+    is_rate_limit_exceeded_error,
+)
 from src.backend.app.services.embeddings import (
     embed_documents,
     embed_query,
@@ -229,9 +233,11 @@ def retrieve_relevant_chunks_with_metadata(
 
         fused_candidates.sort(key=lambda x: x[1], reverse=True)
         return [c for c, _ in fused_candidates[:top_k]]
-    except RetrievalError:
+    except (RetrievalError, CircuitOpenError):
         raise
     except Exception as exc:
+        if is_rate_limit_exceeded_error(exc):
+            raise
         raise RetrievalError(f"RAG retrieval failed: {exc}") from exc
     finally:
         if conn is not None:

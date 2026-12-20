@@ -6,6 +6,10 @@ from typing import Any
 
 import numpy as np
 from src.backend.app.config import settings
+from src.backend.app.services.circuit_breaker import (
+    CircuitOpenError,
+    is_rate_limit_exceeded_error,
+)
 from src.backend.app.services.embeddings import (
     embed_query,
     get_active_embedding_model,
@@ -230,9 +234,11 @@ class LegalMultiVectorRetriever:
 
             return results[:top_k]
 
-        except RetrievalError:
+        except (RetrievalError, CircuitOpenError):
             raise
         except Exception as exc:
+            if is_rate_limit_exceeded_error(exc):
+                raise
             logger.error(f"❌ MultiVector retrieval failed: {exc}")
             raise RetrievalError(f"MultiVector retrieval failed: {exc}") from exc
         finally:
