@@ -115,11 +115,14 @@ CREATE TABLE IF NOT EXISTS parent_documents (
     clause_type VARCHAR(100) DEFAULT 'Section',
     text TEXT NOT NULL,
     embedding vector(768),
+    embedding_model VARCHAR(255),
     metadata JSONB DEFAULT '{}',
     created_at TIMESTAMP DEFAULT NOW()
 );
 
+ALTER TABLE parent_documents ADD COLUMN IF NOT EXISTS embedding_model VARCHAR(255);
 CREATE INDEX IF NOT EXISTS idx_parent_documents_contract_id ON parent_documents(contract_id);
+CREATE INDEX IF NOT EXISTS idx_parent_documents_embedding_model ON parent_documents(embedding_model);
 CREATE INDEX IF NOT EXISTS idx_parent_documents_embedding ON parent_documents USING ivfflat (embedding vector_cosine_ops) WITH (lists = 100);
 
 -- 10. Document Clauses (Child Chunks)
@@ -130,11 +133,14 @@ CREATE TABLE IF NOT EXISTS clauses (
     text TEXT NOT NULL,
     clause_type VARCHAR(100),
     entities JSONB,
-    embedding vector(768)
+    embedding vector(768),
+    embedding_model VARCHAR(255)
 );
 
 ALTER TABLE clauses ADD COLUMN IF NOT EXISTS parent_document_id UUID REFERENCES parent_documents(id) ON DELETE SET NULL;
+ALTER TABLE clauses ADD COLUMN IF NOT EXISTS embedding_model VARCHAR(255);
 CREATE INDEX IF NOT EXISTS idx_clauses_parent_doc_id ON clauses(parent_document_id);
+CREATE INDEX IF NOT EXISTS idx_clauses_embedding_model ON clauses(embedding_model);
 -- HNSW index supports cosine similarity search even on empty tables without ivfflat training rows
 CREATE INDEX IF NOT EXISTS idx_clauses_embedding ON clauses USING hnsw (embedding vector_cosine_ops);
 

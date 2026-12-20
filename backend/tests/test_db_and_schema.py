@@ -129,8 +129,12 @@ def test_setup_db_sql_contains_required_schema_contracts():
     assert "thread_id VARCHAR(128) PRIMARY KEY" in sql
     assert "idx_analysis_threads_contract" in sql
 
-    # clauses vector index
+    # clauses vector index & embedding_model provenance
     assert "idx_clauses_embedding" in sql
+    assert "ALTER TABLE parent_documents ADD COLUMN IF NOT EXISTS embedding_model VARCHAR(255)" in sql
+    assert "ALTER TABLE clauses ADD COLUMN IF NOT EXISTS embedding_model VARCHAR(255)" in sql
+    assert "idx_parent_documents_embedding_model" in sql
+    assert "idx_clauses_embedding_model" in sql
 
 
 @pytest.mark.asyncio

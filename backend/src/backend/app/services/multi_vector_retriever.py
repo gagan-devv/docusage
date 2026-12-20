@@ -6,8 +6,13 @@ from typing import Any
 
 import numpy as np
 from src.backend.app.config import settings
+from src.backend.app.services.embeddings import (
+    embed_query,
+    get_active_embedding_model,
+)
 from src.backend.app.services.rag import (
     RetrievalError,
+    _resolve_contract_org_id,
     _safe_register_vector,
     compute_bm25_sparse_scores,
     compute_cosine_similarity,
@@ -33,6 +38,7 @@ class LegalMultiVectorRetriever:
         top_k: int = 5,
         use_reranker: bool = False,
         filter_metadata: dict[str, Any] | None = None,
+        org_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """
         Retrieve clauses using MultiVector approach.
@@ -51,6 +57,7 @@ class LegalMultiVectorRetriever:
             top_k,
             use_reranker,
             filter_metadata,
+            org_id,
         )
 
     def _retrieve_clauses_sync(
@@ -60,24 +67,29 @@ class LegalMultiVectorRetriever:
         top_k: int,
         use_reranker: bool,
         filter_metadata: dict[str, Any] | None,
+        org_id: str | None = None,
     ) -> list[dict[str, Any]]:
         conn = None
         try:
             conn = get_db_connection()
             _safe_register_vector(conn)
-            model = get_embedding_model()
-            query_embedding = np.asarray(model.encode([query])[0], dtype=np.float32)
-
             cursor = conn.cursor()
 
-            # 1. Fetch child clauses scoped to contract_id
+            resolved_org_id = org_id or _resolve_contract_org_id(cursor, valid_uuid)
+            active_model = get_active_embedding_model(org_id=resolved_org_id)
+            query_embedding = np.asarray(
+                embed_query(query, org_id=resolved_org_id, local_model_fn=get_embedding_model),
+                dtype=np.float32,
+            )
+
+            # 1. Fetch child clauses scoped to contract_id and active embedding model
             cursor.execute(
                 """
                 SELECT id, text, clause_type, entities, embedding, parent_document_id
                 FROM clauses
-                WHERE contract_id = %s
+                WHERE contract_id = %s AND embedding_model = %s
                 """,
-                (valid_uuid,),
+                (valid_uuid, active_model),
             )
             rows = cursor.fetchall()
 
@@ -172,9 +184,9 @@ class LegalMultiVectorRetriever:
                     f"""
                     SELECT id, text, clause_type, metadata, contract_id
                     FROM parent_documents
-                    WHERE id IN ({format_strings}) AND contract_id = %s
+                    WHERE id IN ({format_strings}) AND contract_id = %s AND embedding_model = %s
                     """,
-                    (*ordered_parent_ids, valid_uuid),
+                    (*ordered_parent_ids, valid_uuid, active_model),
                 )
                 parent_rows = cursor.fetchall()
 

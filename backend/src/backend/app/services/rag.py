@@ -7,6 +7,12 @@ import numpy as np
 from sentence_transformers import SentenceTransformer
 
 from src.backend.app.config import settings
+from src.backend.app.services.embeddings import (
+    embed_documents,
+    embed_query,
+    get_active_embedding_model,
+    get_local_embedding_model,
+)
 from src.backend.app.utils.db import get_db_connection, release_db_connection
 from src.backend.app.utils.metrics import rag_search_duration_seconds
 
@@ -25,8 +31,20 @@ _model: Optional[SentenceTransformer] = None
 def get_embedding_model() -> SentenceTransformer:
     global _model
     if _model is None:
-        _model = SentenceTransformer(settings.embedding_model_name)
+        _model = get_local_embedding_model(settings.embedding_model_name)
     return _model
+
+
+def _resolve_contract_org_id(cursor: Any, contract_id: str) -> Optional[str]:
+    """Look up contracts.org_id for workspace-scoped embedding selection."""
+    try:
+        cursor.execute("SELECT org_id FROM contracts WHERE id = %s", (contract_id,))
+        row = cursor.fetchone()
+        if row and row[0]:
+            return str(uuid.UUID(str(row[0])))
+    except Exception:
+        return None
+    return None
 
 def chunk_contract(file_path: str, chunk_size: int = 512) -> List[str]:
     with open(file_path, "r", encoding="utf-8") as f:
@@ -77,9 +95,8 @@ def compute_cosine_similarity(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
         return 0.0
     return float(np.dot(vec_a, vec_b) / (norm_a * norm_b))
 
-def generate_embeddings(chunks: List[str]) -> List[List[float]]:
-    model = get_embedding_model()
-    return model.encode(chunks).tolist()
+def generate_embeddings(chunks: List[str], org_id: Optional[str] = None) -> List[List[float]]:
+    return embed_documents(chunks, org_id=org_id, local_model_fn=get_embedding_model)
 
 
 def compute_bm25_sparse_scores(query: str, chunks: List[Dict[str, Any]]) -> List[float]:
@@ -106,12 +123,22 @@ def compute_bm25_sparse_scores(query: str, chunks: List[Dict[str, Any]]) -> List
 
 
 @rag_search_duration_seconds.time()
-def retrieve_relevant_clauses(query: str, contract_id: Any, top_k: int = 3) -> List[str]:
-    chunks = retrieve_relevant_chunks_with_metadata(query, contract_id, top_k)
+def retrieve_relevant_clauses(
+    query: str,
+    contract_id: Any,
+    top_k: int = 3,
+    org_id: Optional[str] = None,
+) -> List[str]:
+    chunks = retrieve_relevant_chunks_with_metadata(query, contract_id, top_k, org_id=org_id)
     return [c["text"] for c in chunks]
 
 
-def retrieve_relevant_chunks_with_metadata(query: str, contract_id: Any, top_k: int = 3) -> List[Dict[str, Any]]:
+def retrieve_relevant_chunks_with_metadata(
+    query: str,
+    contract_id: Any,
+    top_k: int = 3,
+    org_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """Hybrid Retrieval: Combines pgvector dense cosine similarity with sparse BM25 keyword matching via RRF."""
     if contract_id is None or not str(contract_id).strip():
         raise ValueError("contract_id is required")
@@ -121,19 +148,23 @@ def retrieve_relevant_chunks_with_metadata(query: str, contract_id: Any, top_k: 
     try:
         conn = get_db_connection()
         _safe_register_vector(conn)
-        model = get_embedding_model()
-        query_embedding = np.asarray(model.encode([query])[0], dtype=np.float32)
-
         cursor = conn.cursor()
 
-        # 1. Fetch all candidate clauses scoped to the contract
+        resolved_org_id = org_id or _resolve_contract_org_id(cursor, valid_uuid)
+        active_model = get_active_embedding_model(org_id=resolved_org_id)
+        query_embedding = np.asarray(
+            embed_query(query, org_id=resolved_org_id, local_model_fn=get_embedding_model),
+            dtype=np.float32,
+        )
+
+        # 1. Fetch all candidate clauses scoped to the contract and active embedding model
         cursor.execute(
             """
             SELECT id, text, clause_type, entities, embedding
             FROM clauses
-            WHERE contract_id = %s
+            WHERE contract_id = %s AND embedding_model = %s
             """,
-            (valid_uuid,),
+            (valid_uuid, active_model),
         )
         rows = cursor.fetchall()
         cursor.close()
