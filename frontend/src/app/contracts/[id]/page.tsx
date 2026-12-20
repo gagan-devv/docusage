@@ -7,7 +7,7 @@ import { DocumentViewer } from "@/components/reviewer/DocumentViewer";
 import { PolicyInspector } from "@/components/reviewer/PolicyInspector";
 import { DecisionDock } from "@/components/reviewer/DecisionDock";
 import { api } from "@/lib/api";
-import { Contract, Policy, GraphState, AnalysisSession, ContractClause, ClauseHighlight } from "@/types";
+import { Contract, Policy, GraphState, AnalysisSession, ContractClause, ClauseHighlight, UserSetting } from "@/types";
 import { ArrowLeft, UserPlus, ShieldCheck, Download, FileText, FileCode } from "lucide-react";
 import Link from "next/link";
 import { AccessGrantModal } from "@/components/contracts/AccessGrantModal";
@@ -121,14 +121,21 @@ export default function ContractReviewPage() {
   };
 
   const [isPersonalWorkspace, setIsPersonalWorkspace] = useState(false);
+  const [activeSetting, setActiveSetting] = useState<UserSetting | null>(null);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
 
-  // Load policies and workspace mode
+  // Load policies, provider settings, and workspace mode
   useEffect(() => {
     setPoliciesLoaded(false);
     api
       .getMe()
       .then((res) => setIsPersonalWorkspace(Boolean(res.user?.is_personal_workspace)))
       .catch(() => {});
+    api
+      .getSettings()
+      .then((setting) => setActiveSetting(setting))
+      .catch(() => setActiveSetting(null))
+      .finally(() => setSettingsLoaded(true));
     api
       .listPolicies()
       .then((pols: Policy[]) => {
@@ -187,9 +194,20 @@ export default function ContractReviewPage() {
       .catch(() => setClauses([]));
   }, [contractId]);
 
+  const isProviderNotConfigured =
+    Boolean(
+      activeSetting &&
+        (activeSetting.missing_credentials || activeSetting.is_configured === false)
+    ) || graphState?.error_code === "PROVIDER_NOT_CONFIGURED";
+
+  const providerBlockedReason =
+    activeSetting?.status_reason ||
+    graphState?.failure_reason ||
+    "No LLM provider credentials configured. Configure a provider in Settings to run an audit.";
+
   // 3. Start or resume LangGraph review session with selected policy
   useEffect(() => {
-    if (!contractId || !contract || !policiesLoaded || selectedPolicyId === null) return;
+    if (!contractId || !contract || !policiesLoaded || selectedPolicyId === null || !settingsLoaded) return;
     if (!policies.some((p) => p.id === selectedPolicyId)) return;
 
     const storageKey = `docusage_thread_${contractId}_pol${selectedPolicyId}`;
@@ -234,6 +252,14 @@ export default function ContractReviewPage() {
       if (cancelled) return;
       setThreadId(defaultThreadId);
 
+      if (
+        activeSetting &&
+        (activeSetting.missing_credentials || activeSetting.is_configured === false)
+      ) {
+        setAwaitingHumanDecision(false);
+        return;
+      }
+
       try {
         const res = await api.startAnalysis(contractId, selectedPolicyId, defaultThreadId);
         if (!cancelled) {
@@ -260,7 +286,7 @@ export default function ContractReviewPage() {
     return () => {
       cancelled = true;
     };
-  }, [contractId, contract, policiesLoaded, policies, selectedPolicyId]);
+  }, [contractId, contract, policiesLoaded, policies, selectedPolicyId, settingsLoaded, activeSetting]);
 
   useEffect(() => {
     if (selectedPolicyId === null) {
@@ -439,6 +465,24 @@ export default function ContractReviewPage() {
           </button>
         </div>
       </div>
+
+      {/* Provider not configured banner */}
+      {isProviderNotConfigured && (
+        <div
+          data-testid="provider-not-configured-banner"
+          className="px-4 sm:px-6 py-2.5 border-b bg-rose-500/10 border-rose-500/20 text-rose-700 dark:text-rose-300 text-xs flex items-center justify-between gap-3"
+        >
+          <span className="font-mono">
+            LLM provider required before running or completing an audit: {providerBlockedReason}
+          </span>
+          <Link
+            href="/settings"
+            className="shrink-0 px-2.5 py-1 rounded bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/30 font-medium transition-colors"
+          >
+            Configure Provider
+          </Link>
+        </div>
+      )}
 
       {/* Empty-policy prompt banner */}
       {policiesLoaded && policies.length === 0 && (

@@ -146,6 +146,10 @@ export interface UserSetting {
   ollama_base_url?: string;
   is_active: boolean;
   updated_at?: string | null;
+  is_configured?: boolean;
+  missing_credentials?: boolean;
+  status_label?: string;
+  status_reason?: string | null;
 }
 
 export interface OllamaModelTag {
