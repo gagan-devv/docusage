@@ -194,57 +194,76 @@ def test_failed_audit_zero_findings_cannot_be_approved():
 # ---------------------------------------------------------------------------
 
 
-def _assert_circuit_breaker_lifecycle(breaker_cls, open_exc_cls, clock):
-    """Helper for Package F: verify CLOSED -> OPEN -> HALF_OPEN (1 trial) -> CLOSED."""
-    breaker = breaker_cls(failure_threshold=3, recovery_timeout_seconds=30.0, clock=clock)
-    assert breaker.state == "CLOSED"
+def test_circuit_breaker_opens_fails_fast_and_recovers_after_cooldown():
+    """Package F guarantee: CLOSED -> OPEN (CIRCUIT_OPEN) -> HALF_OPEN (1 trial) -> CLOSED."""
+    from src.backend.app.services.circuit_breaker import (
+        CircuitBreaker,
+        CircuitOpenError,
+        CircuitState,
+    )
+
+    now = [100.0]
+    breaker = CircuitBreaker(
+        "llm",
+        failure_threshold=3,
+        cooldown_seconds=30.0,
+        max_retries=0,
+        clock_fn=lambda: now[0],
+        sleep_fn=lambda _: None,
+    )
+    assert breaker.state == CircuitState.CLOSED
+
+    def _boom():
+        raise RuntimeError("upstream 503")
 
     for _ in range(3):
         with pytest.raises(RuntimeError):
-            breaker.call(lambda: (_ for _ in ()).throw(RuntimeError("upstream 503")))
+            breaker.call(_boom)
 
-    assert breaker.state == "OPEN"
-    with pytest.raises(open_exc_cls) as exc_info:
+    assert breaker.state == CircuitState.OPEN
+    with pytest.raises(CircuitOpenError) as exc_info:
         breaker.call(lambda: "should_not_run")
-    assert "CIRCUIT_OPEN" in str(exc_info.value)
+    assert exc_info.value.error_code == "CIRCUIT_OPEN"
 
-    # Advance clock past cooldown -> HALF_OPEN allows 1 trial request and recovers to CLOSED
-    clock.advance(31.0)
-    assert breaker.state == "HALF_OPEN"
+    now[0] += 31.0
+    assert breaker.state == CircuitState.HALF_OPEN
     assert breaker.call(lambda: "ok") == "ok"
-    assert breaker.state == "CLOSED"
+    assert breaker.state == CircuitState.CLOSED
 
 
-def test_circuit_breaker_opens_fails_fast_and_recovers_after_cooldown():
-    """Package F guarantee: CLOSED -> OPEN (CIRCUIT_OPEN) -> HALF_OPEN (1 trial) -> CLOSED."""
-    cb_mod = pytest.importorskip(
-        "src.backend.app.services.circuit_breaker",
-        reason="Waiting for Package F (circuit breaker) to merge into integration",
-    )
-    assert cb_mod is not None
-    # Once Package F merges, wire _assert_circuit_breaker_lifecycle to the exact class/API.
-
-
-# ---------------------------------------------------------------------------
-# Package G Template: Platform-funded vs BYOK Workspace Quotas
-# ---------------------------------------------------------------------------
-
-
-def _assert_platform_quota_vs_byok(quota_service, platform_org_id: str, byok_org_id: str):
-    """Helper for Package G: platform-funded throttles with 'available again at'; BYOK bypasses."""
-    result = quota_service.check_and_consume(org_id=platform_org_id, tokens=100)
-    assert result.allowed is False
-    assert "available again at" in (result.detail or "").lower()
-
-    byok_result = quota_service.check_and_consume(org_id=byok_org_id, tokens=100)
-    assert byok_result.allowed is True
-
-
-def test_platform_funded_workspace_throttled_while_byok_bypasses_platform_quotas():
+def test_platform_funded_workspace_throttled_while_byok_bypasses_platform_quotas(monkeypatch):
     """Package G guarantee: platform-funded RPM/TPD/concurrency throttle vs BYOK bypass."""
-    quota_mod = pytest.importorskip(
-        "src.backend.app.services.workspace_quota",
-        reason="Waiting for Package G (workspace quotas) to merge into integration",
+    from src.backend.app.config import settings
+    from src.backend.app.services.rate_limiter import (
+        FundingMode,
+        RateLimitExceededError,
+        RateLimiter,
     )
-    assert quota_mod is not None
-    # Once Package G merges, wire _assert_platform_quota_vs_byok to the exact service/API.
+
+    monkeypatch.setattr(settings, "platform_rpm_limit_workspace", 1)
+    monkeypatch.setattr(settings, "platform_rpm_limit_user", 10)
+    limiter = RateLimiter()
+    limiter._use_redis = False
+
+    # Platform-funded workspace is throttled after 1 RPM with 'available again at'
+    limiter.check_and_consume_request(
+        funding_mode=FundingMode.PLATFORM,
+        workspace_id="ws-platform",
+        user_id="user-1",
+    )
+    with pytest.raises(RateLimitExceededError) as exc_info:
+        limiter.check_and_consume_request(
+            funding_mode=FundingMode.PLATFORM,
+            workspace_id="ws-platform",
+            user_id="user-1",
+        )
+    assert exc_info.value.error_code == "RATE_LIMIT_EXCEEDED"
+    assert "available again at" in str(exc_info.value).lower()
+
+    # BYOK workspace is not subject to platform RPM/TPD quotas
+    for _ in range(5):
+        limiter.check_and_consume_request(
+            funding_mode=FundingMode.BYOK,
+            workspace_id="ws-byok",
+            user_id="user-1",
+        )
