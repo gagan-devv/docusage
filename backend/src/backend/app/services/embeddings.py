@@ -16,6 +16,7 @@ from src.backend.app.services.circuit_breaker import (
 )
 from src.backend.app.services.rate_limiter import (
     FundingMode,
+    RateLimitContext,
     RateLimitExceededError,
     rate_limiter,
     resolve_funding_mode,
@@ -291,28 +292,20 @@ def embed_documents(
             "user_id": user_id,
         },
     )
-    rate_limiter.check_and_consume_request(
-        funding_mode=funding_mode,
-        workspace_id=org_id,
-        user_id=user_id,
-    )
-    with rate_limiter.sync_provider_slot(
+    rl_ctx = RateLimitContext(
         funding_mode=funding_mode,
         workspace_id=org_id,
         user_id=user_id,
         provider=cfg["provider"],
-    ):
+    )
+    rate_limiter.check_and_consume_request(rl_ctx)
+    with rate_limiter.sync_provider_slot(rl_ctx):
         if cfg["provider"] == "gemini":
             vectors = _gemini_embed_documents(texts, model=cfg["model"], api_key=cfg["api_key"])
         else:
             vectors = _local_embed_texts(texts, model_name=cfg["model"], local_model_fn=local_model_fn)
     estimated_tokens = max(1, sum(len(t) for t in texts) // 4)
-    rate_limiter.record_token_usage(
-        funding_mode=funding_mode,
-        workspace_id=org_id,
-        user_id=user_id,
-        tokens=estimated_tokens,
-    )
+    rate_limiter.record_token_usage(rl_ctx, tokens=estimated_tokens)
     return vectors
 
 
@@ -335,27 +328,19 @@ def embed_query(
             "user_id": user_id,
         },
     )
-    rate_limiter.check_and_consume_request(
-        funding_mode=funding_mode,
-        workspace_id=org_id,
-        user_id=user_id,
-    )
-    with rate_limiter.sync_provider_slot(
+    rl_ctx = RateLimitContext(
         funding_mode=funding_mode,
         workspace_id=org_id,
         user_id=user_id,
         provider=cfg["provider"],
-    ):
+    )
+    rate_limiter.check_and_consume_request(rl_ctx)
+    with rate_limiter.sync_provider_slot(rl_ctx):
         if cfg["provider"] == "gemini":
             vector = _gemini_embed_query(text, model=cfg["model"], api_key=cfg["api_key"])
         else:
             vectors = _local_embed_texts([text], model_name=cfg["model"], local_model_fn=local_model_fn)
             vector = vectors[0]
     estimated_tokens = max(1, len(text) // 4)
-    rate_limiter.record_token_usage(
-        funding_mode=funding_mode,
-        workspace_id=org_id,
-        user_id=user_id,
-        tokens=estimated_tokens,
-    )
+    rate_limiter.record_token_usage(rl_ctx, tokens=estimated_tokens)
     return vector

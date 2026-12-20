@@ -68,7 +68,8 @@ async def test_get_active_setting_readiness_for_local_ollama_and_cloud(monkeypat
     assert ollama_setting["status_label"] == "Ready"
     assert ollama_setting["status_reason"] is None
 
-    # 3. Cloud provider (openai) without API key -> Missing API Key
+    # 3. Cloud provider (openai) without API key and without platform key -> Missing API Key
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     cloud_missing_row = (2, "openai", "gpt-4o", "text-embedding-3-small", None, "http://localhost:11434", True, None)
     fake_missing_conn = FakePGConnection()
     fake_missing_conn.add_handler("user_settings", rows=[cloud_missing_row])
@@ -211,3 +212,36 @@ def test_audit_blocked_when_local_provider_lacks_hf_token(monkeypatch):
     assert result["awaiting_human_decision"] is False
     assert result["state"]["risk_score"] is None
     assert result["state"]["compliance_score"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "env_var", "env_value"),
+    [
+        ("openai", "OPENAI_API_KEY", "sk-platform-openai"),
+        ("anthropic", "ANTHROPIC_API_KEY", "sk-ant-platform"),
+        ("gemini", "GEMINI_API_KEY", "gk-platform-gemini"),
+        ("gemini", "GOOGLE_API_KEY", "gk-platform-google"),
+    ],
+)
+async def test_platform_funded_cloud_provider_ready_when_platform_key_present(
+    monkeypatch, provider, env_var, env_value
+):
+    for var in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv(env_var, env_value)
+
+    row = (10, provider, "default-llm", "default-emb", None, "http://localhost:11434", True, None)
+    fake_conn = FakePGConnection()
+    fake_conn.add_handler("user_settings", rows=[row])
+    monkeypatch.setattr("src.backend.app.services.provider_manager.get_db_connection", lambda: fake_conn)
+    monkeypatch.setattr("src.backend.app.services.provider_manager.release_db_connection", lambda conn: None)
+
+    setting = await get_active_setting(org_id="11111111-1111-1111-1111-111111111111")
+    assert setting["provider"] == provider
+    assert setting["has_api_key"] is False
+    assert setting["funding_mode"] == "platform"
+    assert setting["is_configured"] is True
+    assert setting["missing_credentials"] is False
+    assert setting["status_label"] == "Ready"
+    assert setting["status_reason"] is None
