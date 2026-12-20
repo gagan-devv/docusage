@@ -384,3 +384,56 @@ def test_user_profile_fetch_and_update_offline(monkeypatch):
     updated = asyncio.run(save_user_profile(user_id, {"title": "General Counsel"}, org_id=org_id))
     assert updated["id"] == user_id
     assert any("UPDATE users SET title = %s WHERE id = %s" in q[0] for q in conn.executed_queries)
+
+
+def test_qa_auth_bypass_rejected_by_default_and_in_production(monkeypatch):
+    configure_clerk_jwks_mock(monkeypatch)
+    client = TestClient(app)
+
+    # 1. Unset (default) -> 401
+    monkeypatch.delenv("QA_AUTH_BYPASS", raising=False)
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.setattr(config_mod.settings, "qa_auth_bypass", False)
+    monkeypatch.setattr(config_mod.settings, "environment", "development")
+
+    resp = client.get("/auth/me", headers={"Authorization": "Bearer qa-bypass-token"})
+    assert resp.status_code == 401
+
+    # 2. Explicitly 0 -> 401
+    monkeypatch.setenv("QA_AUTH_BYPASS", "0")
+    resp = client.get("/auth/me", headers={"Authorization": "Bearer qa-bypass-token"})
+    assert resp.status_code == 401
+
+    # 3. QA_AUTH_BYPASS=1 but ENVIRONMENT=production -> 401 (must never bypass in production)
+    monkeypatch.setenv("QA_AUTH_BYPASS", "1")
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    resp = client.get("/auth/me", headers={"Authorization": "Bearer qa-bypass-token"})
+    assert resp.status_code == 401
+
+    # 4. QA_AUTH_BYPASS=1 and ENVIRONMENT=development -> resolves QA admin user
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("DOCUSAGE_ENV", "test")
+    qa_user = CurrentUser(
+        id=str(uuid.uuid4()),
+        email="qa-admin@docusage.local",
+        name="QA Admin",
+        org_id=str(uuid.uuid4()),
+        role="Owner",
+        priority=100,
+        is_admin=True,
+        is_personal_workspace=True,
+    )
+    called_with = {}
+
+    async def _fake_resolve(**kwargs):
+        called_with.update(kwargs)
+        return qa_user
+
+    monkeypatch.setattr("src.backend.app.routes.auth.resolve_or_provision_clerk_user", _fake_resolve)
+    resp = client.get("/auth/me", headers={"Authorization": "Bearer qa-bypass-token"})
+    assert resp.status_code == 200
+    body = resp.json()["user"]
+    assert body["email"] == "qa-admin@docusage.local"
+    assert body["is_admin"] is True
+    assert body["role"] == "Owner"
+    assert called_with["clerk_id"] == "qa-bypass-admin"

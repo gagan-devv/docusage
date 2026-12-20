@@ -209,4 +209,85 @@ describe("API Client, Clerk Bearer Injection, X-Org-Id & Fail-Closed Flows", () 
     await expect(api.getMe()).rejects.toThrow(/401/);
     expect(capturedAuthHeader).toBeNull();
   });
+
+  it("supplies qa-bypass-token immediately when NEXT_PUBLIC_QA_AUTH_BYPASS=1 outside production", async () => {
+    const prevBypass = process.env.NEXT_PUBLIC_QA_AUTH_BYPASS;
+    const prevEnv = process.env.ENVIRONMENT;
+    const prevPublicEnv = process.env.NEXT_PUBLIC_ENVIRONMENT;
+    process.env.NEXT_PUBLIC_QA_AUTH_BYPASS = "1";
+    delete process.env.ENVIRONMENT;
+    delete process.env.NEXT_PUBLIC_ENVIRONMENT;
+
+    try {
+      let capturedAuthHeader: string | null = null;
+      router.get("/auth/me", (req) => {
+        capturedAuthHeader = req.headers.get("Authorization");
+        return {
+          status: 200,
+          json: {
+            user: {
+              id: "qa-1",
+              email: "qa-admin@docusage.local",
+              name: "QA Admin",
+              org_id: "org-qa",
+              role: "Owner",
+              priority: 100,
+              is_admin: true,
+              is_personal_workspace: true,
+            },
+          },
+        };
+      });
+
+      mockUseAuth.mockReturnValue({
+        getToken: vi.fn().mockResolvedValue(null),
+        isLoaded: false,
+        isSignedIn: false,
+      });
+
+      render(<AuthTokenBridge />);
+
+      const me = await api.getMe();
+      expect(capturedAuthHeader).toBe("Bearer qa-bypass-token");
+      expect(me.user.is_admin).toBe(true);
+    } finally {
+      if (prevBypass === undefined) delete process.env.NEXT_PUBLIC_QA_AUTH_BYPASS;
+      else process.env.NEXT_PUBLIC_QA_AUTH_BYPASS = prevBypass;
+      if (prevEnv === undefined) delete process.env.ENVIRONMENT;
+      else process.env.ENVIRONMENT = prevEnv;
+      if (prevPublicEnv === undefined) delete process.env.NEXT_PUBLIC_ENVIRONMENT;
+      else process.env.NEXT_PUBLIC_ENVIRONMENT = prevPublicEnv;
+    }
+  });
+
+  it("never supplies qa-bypass-token when ENVIRONMENT=production", async () => {
+    const prevBypass = process.env.NEXT_PUBLIC_QA_AUTH_BYPASS;
+    const prevEnv = process.env.ENVIRONMENT;
+    process.env.NEXT_PUBLIC_QA_AUTH_BYPASS = "1";
+    process.env.ENVIRONMENT = "production";
+
+    try {
+      let capturedAuthHeader: string | null = "unexpected";
+      router.get("/auth/me", (req) => {
+        capturedAuthHeader = req.headers.get("Authorization");
+        return { status: 401, json: { detail: "Not authenticated" } };
+      });
+
+      mockUseAuth.mockReturnValue({
+        getToken: vi.fn().mockResolvedValue(null),
+        isLoaded: false,
+        isSignedIn: false,
+      });
+
+      render(<AuthTokenBridge />);
+
+      await expect(api.getMe()).rejects.toThrow(/401/);
+      expect(capturedAuthHeader).toBeNull();
+    } finally {
+      if (prevBypass === undefined) delete process.env.NEXT_PUBLIC_QA_AUTH_BYPASS;
+      else process.env.NEXT_PUBLIC_QA_AUTH_BYPASS = prevBypass;
+      if (prevEnv === undefined) delete process.env.ENVIRONMENT;
+      else process.env.ENVIRONMENT = prevEnv;
+    }
+  });
 });
