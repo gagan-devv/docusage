@@ -6,7 +6,7 @@ This document provides an exhaustive, authoritative technical architecture speci
 
 ## 1. System Overview & Monorepo Topology
 
-Docusage is architected as an isolated monorepo that separates high-throughput Python AI, retrieval, and background execution services from a modern React 19 / Next.js 16 web application.
+Docusage is architected as an isolated monorepo that separates high-throughput Python AI, retrieval, and background execution services from a modern React 18 / Next.js 16 web application.
 
 ```
 docusage/
@@ -23,25 +23,25 @@ docusage/
 │   │   ├── app/
 │   │   │   ├── main.py            # FastAPI entry point, lifespan DI, /health/ready, CORS, metrics
 │   │   │   ├── config.py          # Pydantic BaseSettings environment & secrets config
-│   │   │   ├── routes/            # auth, admin, contracts, policies, settings, metrics
-│   │   │   ├── services/          # auth, rbac, crag, rag, llm, contracts, policies, export, provider_manager
+│   │   │   ├── routes/            # auth, admin, orgs, contracts, policies, settings, metrics
+│   │   │   ├── services/          # auth, rbac, orgs, crag, rag, llm, contracts, policies, export, provider_manager
 │   │   │   ├── models/            # Pydantic request/response schemas
-│   │   │   └── utils/             # jwt, security (HKDF + Fernet), db (ThreadedConnectionPool), logging, metrics, tracking
+│   │   │   └── utils/             # jwt (Clerk JWKS), security (HKDF + Fernet), db (ThreadedConnectionPool), logging, metrics, tracking
 │   │   └── worker/
 │   │       ├── celery_app.py      # Celery broker, acks_late & task time limits
 │   │       └── tasks.py           # Idempotent ingestion tasks (chunking, embeddings, realpath checks)
-│   └── tests/                     # 120 offline deterministic Pytest tests (unit, property, CRAG, SSRF, RBAC, checkpointer)
+│   └── tests/                     # 127 offline deterministic Pytest tests (unit, property, CRAG, SSRF, RBAC, checkpointer)
 │
 ├── frontend/                      # Next.js 16 (App Router) TypeScript Client
 │   ├── Dockerfile                 # Multi-stage production container build
-│   ├── package.json               # Next.js 16, React 19, Tailwind, Vitest
+│   ├── package.json               # Next.js 16, React 18, Tailwind, Vitest
 │   ├── tailwind.config.ts         # Titanium & Zinc theme design tokens
 │   ├── src/
-│   │   ├── app/                   # App Router pages (/login, /contracts, /policies, /admin/roles, /evals)
+│   │   ├── app/                   # App Router pages (/login, /signup, /logout, /invite/[token], /contracts, /policies, /admin/roles, /evals, /profile, /settings)
 │   │   ├── components/            # Reviewer, DecisionDock, AccessGrantModal, SettingsModal
-│   │   ├── lib/                   # Typed API client (api.ts with 401 single-flight refresh)
+│   │   ├── lib/                   # Typed API client (api.ts with Clerk token getter & X-Org-Id)
 │   │   └── types/                 # TypeScript interfaces
-│   └── tests/                     # 32 Vitest unit/flow tests across 10 suites + FakeHttpRouter
+│   └── tests/                     # 29 Vitest unit/flow tests across 10 suites + FakeHttpRouter
 │
 ├── scripts/
 │   ├── setup_db.sql               # PostgreSQL pgvector schema, roles, members, grants, seed
@@ -59,9 +59,9 @@ docusage/
 ```mermaid
 flowchart TB
     subgraph ClientLayer ["Frontend Presentation Layer (Port 3000)"]
-        UI["Next.js 16 App Router<br/>(React 19, Tailwind CSS)"]
+        UI["Next.js 16 App Router<br/>(React 18, Tailwind CSS)"]
         Reviewer["Interactive Legal Reviewer<br/>& Decision Dock"]
-        AuthUI["Passwordless Login & Admin Panel"]
+        AuthUI["Clerk Sign-In/Sign-Up, Invites & Admin"]
     end
 
     subgraph APILayer ["API Gateway Layer (Port 8000)"]
@@ -94,7 +94,7 @@ flowchart TB
 
     UI -->|REST / Bearer JWT| Gateway
     Reviewer -->|REST / JSON| Gateway
-    AuthUI -->|REST / OTP| Gateway
+    AuthUI -->|Clerk RS256 JWT + X-Org-Id| Gateway
     
     Gateway --> AuthGuards
     Gateway --> MetricsMid
@@ -233,63 +233,46 @@ flowchart TD
 
 ---
 
-## 4. Identity, Authentication & Session Security 🔑
+## 4. Identity, Authentication & Workspace Provisioning 🔑
 
-Docusage employs a passwordless, email-driven authentication architecture backed by cryptographically signed JSON Web Tokens (JWT) and single-use token family rotation.
+Docusage delegates user authentication and session management to **Clerk** (`@clerk/nextjs` on the frontend) and verifies every API request on the backend using **Clerk RS256 JWKS** signature verification (`utils/jwt.py`), paired with automatic PostgreSQL workspace provisioning and role-assigned organization invitations.
 
-### 4.1 Authentication Lifecycle
+### 4.1 Clerk JWKS Authentication & Provisioning Lifecycle
 
 ```mermaid
 sequenceDiagram
     autonumber
-    actor Client as User Browser (Next.js)
-    participant AuthRoute as FastAPI /auth Route
+    actor Client as User Browser (Next.js + Clerk)
+    participant Clerk as Clerk Auth / JWKS
+    participant AuthRoute as FastAPI Auth Guard
     participant AuthService as AuthService
-    participant Resend as Resend Email Service
     participant DB as PostgreSQL Database
 
-    Client->>AuthRoute: POST /auth/otp/request { email }
-    AuthRoute->>AuthService: request_email_otp(email)
-    AuthService->>AuthService: Generate 6-digit cryptographically random OTP
-    AuthService->>AuthService: Hash OTP using bcrypt / PBKDF2
-    AuthService->>DB: Invalidate prior OTPs & INSERT INTO auth_otp_codes (TTL 10m)
-    AuthService->>Resend: Dispatch verification email with OTP
-    AuthService-->>Client: HTTP 200 { email, expires_in: 600, dev_otp: null }
-
-    Client->>AuthRoute: POST /auth/otp/verify { email, code }
-    AuthRoute->>AuthService: verify_email_otp(email, code)
-    AuthService->>DB: Query latest OTP record; verify hash & expiration
-    AuthService->>DB: Lookup user; fetch org_id, role, priority from organization_members
-    AuthService->>DB: INSERT INTO refresh_tokens (user_id, family_id, token_hash, expires_at)
-    AuthService->>AuthService: Mint 30-minute Access Token & 7-day Refresh Token
-    AuthService-->>Client: HTTP 200 { access_token, refresh_token, user }
+    Client->>Clerk: Sign in / Sign up (/login, /signup)
+    Clerk-->>Client: Clerk Session & RS256 JWT
+    Client->>AuthRoute: API Request (Authorization: Bearer <jwt>, X-Org-Id)
+    AuthRoute->>AuthRoute: verify_clerk_token(token) via PyJWKClient (RS256, iss, exp, sub, azp)
+    AuthRoute->>AuthService: resolve_or_provision_clerk_user(clerk_id, email, name, active_org_id)
+    AuthService->>DB: Lookup users by clerk_id (or link by email)
+    alt First-time user without membership
+        AuthService->>DB: _provision_personal_workspace() (Owner priority 100 + default policies)
+    end
+    AuthService->>DB: Validate active_org_id membership in organization_members
+    AuthService-->>AuthRoute: CurrentUser(id, email, org_id, role, priority, is_admin, is_personal_workspace)
 ```
 
-### 4.2 Dual-Token Architecture & Replay Attack Protection
+### 4.2 Token Verification, Webhooks & Organization Invitations
 
-| Token Type | Lifespan (TTL) | Payload Claims | Storage & Validation |
-| :--- | :--- | :--- | :--- |
-| **Access Token** | **30 Minutes** (`1800s`) | `sub` (User ID), `email`, `org_id`, `role`, `priority`, `is_admin`, `type: "access"`, `iat`, `exp`, `jti` | Stateless Bearer token verified cryptographically on every request via `get_current_user`. |
-| **Refresh Token** | **7 Days** (`604800s`) | `sub`, `family_id`, `type: "refresh"`, `iat`, `exp`, `jti` | Stored hashed in PostgreSQL `refresh_tokens` table. Used exclusively at `POST /auth/refresh`. |
+| Mechanism | Verification & Claims | Behavior |
+| :--- | :--- | :--- |
+| **Clerk Session JWT** | RS256 via `PyJWKClient` (`CLERK_JWKS_URL` or `{CLERK_ISSUER}/.well-known/jwks.json`); requires `exp`, `iat`, `sub`, `iss`; validates optional `aud` (`CLERK_AUDIENCE`) and `azp` (`CLERK_AUTHORIZED_PARTIES`) | Fails closed with `ClerkTokenError` (HTTP `401`) when issuer/JWKS config is missing or any claim/signature check fails. |
+| **Clerk Webhooks** | `POST /auth/webhooks/clerk` verified via `verify_svix_webhook` (HMAC-SHA256 using `CLERK_WEBHOOK_SECRET` and 300s timestamp tolerance) | Processes `user.created`, `user.updated`, and `user.deleted` (`is_active = FALSE`). |
+| **Organization Invitations** | `organization_invitations` stores SHA-256 `token_hash`, target `email`, `role_id`, `custom_priority_override`, `status`, and `expires_at` | Admins invite via `POST /admin/org/invitations`; recipients accept via shareable `/invite/[token]` (`POST /invitations/{token}/accept`) or email-matched `GET /invitations/pending` + `POST /invitations/id/{invite_id}/accept`. |
 
-**Token Family Rotation & Replay Attack Defense:**
-1. When a client exchanges a refresh token via `POST /auth/refresh`, the server verifies the token signature and verifies that `is_revoked == False`.
-2. The used refresh token is immediately marked `is_revoked = True`.
-3. A new access token and a new refresh token belonging to the same `family_id` are issued.
-4. **Replay Detection:** If an adversary attempts to reuse an already-revoked refresh token, the server detects token theft and immediately revokes all tokens belonging to that `family_id`, requiring the legitimate user to re-authenticate via OTP.
+### 4.3 Fail-Closed Configuration & Production Secrets
 
-### 4.3 Environment-Gated Production Secrets
-
-To prevent deployment with default credentials, `jwt.py` and `security.py` enforce:
-```python
-DOCUSAGE_ENV = os.getenv("DOCUSAGE_ENV", "development").lower()
-JWT_SECRET = os.getenv("JWT_SECRET", os.getenv("SECRET_KEY"))
-if not JWT_SECRET:
-    if DOCUSAGE_ENV == "production":
-        raise RuntimeError("JWT_SECRET or SECRET_KEY environment variable must be set in production mode!")
-    JWT_SECRET = "docusage-secure-jwt-secret-key-2026-production!"
-```
-If `DOCUSAGE_ENV == "production"`, the service will refuse to boot if production keys are absent.
+- **Clerk JWKS Fail-Closed**: `verify_clerk_token` in `utils/jwt.py` refuses all tokens if `CLERK_ISSUER` or JWKS resolution is unconfigured.
+- **Vault Master Secret**: `get_fernet_cipher()` in `utils/security.py` derives a 32-byte key via HKDF-SHA256 from `SECRET_KEY` and raises `RuntimeError` if `SECRET_KEY` is missing when `DOCUSAGE_ENV` is not `development` or `test`.
 
 ---
 
@@ -451,11 +434,11 @@ Queries execute dense vector matching combined with sparse BM25 token matching, 
 erDiagram
     users ||--o{ organization_members : "belongs to"
     users ||--o{ contracts : "created by"
-    users ||--o{ refresh_tokens : "owns"
     users ||--o{ contract_access_grants : "granted access"
     
     organizations ||--o{ organization_roles : "defines"
     organizations ||--o{ organization_members : "employs"
+    organizations ||--o{ organization_invitations : "issues"
     organizations ||--o{ contracts : "owns"
     
     organization_roles ||--o{ organization_members : "assigned to"
@@ -473,15 +456,14 @@ erDiagram
 
 | Table | Primary Key | Foreign Keys | Key Columns & Constraints | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| `users` | `id UUID` | None | `email UNIQUE`, `name`, `title`, `department`, `phone`, `bio`, `jurisdictions TEXT[]`, `timezone`, `preferences JSONB`, `avatar_url`, `is_active` | User identity & executive profile registry |
-| `organizations` | `id UUID` | `owner_id -> users(id)` | `name`, `slug UNIQUE`, `created_at` | Multi-tenant organization boundaries |
+| `users` | `id UUID` | None | `clerk_id UNIQUE`, `email UNIQUE`, `name`, `title`, `department`, `phone`, `bio`, `jurisdictions JSONB`, `timezone`, `preferences JSONB`, `avatar_url`, `is_active` | User identity & executive profile registry |
+| `organizations` | `id UUID` | `owner_id -> users(id)` | `name`, `slug UNIQUE`, `is_personal BOOLEAN`, `created_at` | Multi-tenant organization & personal workspaces |
 | `organization_roles` | `id SERIAL` | `org_id -> organizations(id)` | `role_name`, `priority INT CHECK (1-100)`, `is_admin`, `UNIQUE(org_id, role_name)` | Dynamic seniority rankings per tenant |
 | `organization_members` | `id SERIAL` | `org_id`, `user_id`, `role_id` | `custom_priority_override INT CHECK (1-100)`, `UNIQUE(org_id, user_id)` | Employee membership & seniority overrides |
+| `organization_invitations` | `id UUID` | `org_id`, `role_id`, `invited_by_user_id` | `email`, `custom_priority_override`, `token_hash UNIQUE`, `status ('pending','accepted','revoked')`, `expires_at TIMESTAMPTZ` | Shareable & email-matched workspace invitations |
 | `contracts` | `id UUID` | `org_id`, `created_by_user_id` | `name`, `file_path`, `metadata JSONB`, `access_scope`, `ingestion_status`, `task_id` | Contract records, tenant binding & ingestion status |
 | `contract_access_grants` | `id SERIAL` | `contract_id`, `user_id`, `granted_by_user_id` | `permission_level ('view','edit','admin')`, `expires_at TIMESTAMPTZ`, `UNIQUE(contract_id, user_id)` | Explicit senior-to-junior access delegation |
 | `contract_analysis_threads` | `thread_id VARCHAR(128)` | `contract_id`, `org_id`, `policy_id`, `created_by_user_id` | `status`, `last_result JSONB`, `created_at TIMESTAMPTZ`, `updated_at TIMESTAMPTZ` | Persistent LangGraph HITL thread binding & export cache |
-| `refresh_tokens` | `id UUID` | `user_id -> users(id)` | `token_hash UNIQUE`, `family_id UUID`, `expires_at TIMESTAMPTZ`, `is_revoked` | 7-day session tokens with replay rotation |
-| `auth_otp_codes` | `id SERIAL` | None | `email`, `otp_hash`, `purpose`, `expires_at TIMESTAMPTZ`, `attempts` | 10-minute passwordless verification codes |
 | `parent_documents` | `id UUID` | `contract_id -> contracts(id)` | `section_header`, `clause_type`, `text`, `embedding vector(768)` | Broad parent contract sections |
 | `clauses` | `id SERIAL` | `contract_id`, `parent_document_id` | `text`, `clause_type`, `entities JSONB`, `embedding vector(768)` (`idx_clauses_embedding` HNSW) | Granular child clauses for vector retrieval |
 | `policies` | `id SERIAL` | `org_id -> organizations(id)` | `name`, `rules JSONB`, `UNIQUE(org_id, name)` | Tenant-scoped compliance policies and covenant rules |
@@ -494,7 +476,7 @@ erDiagram
 
 | Vulnerability Vector | Severity | Mitigation Architecture & Implementation | Code-Level Enforcement |
 | :--- | :--- | :--- | :--- |
-| **Unauthenticated Access & Default Fallback** | Critical | Removed unauthenticated admin fallback (backend & `Navbar.tsx`); strict Bearer JWT decode + `users.is_active` check + single-flight 401 refresh. | `routes/auth.py` (`get_current_user` raises 401/403), `frontend/src/components/layout/Navbar.tsx`, `frontend/src/lib/api.ts`. |
+| **Unauthenticated Access & Default Fallback** | Critical | Removed unauthenticated admin fallback (backend & `Navbar.tsx`); strict Clerk RS256 JWKS verification + `users.is_active` check + fail-closed `AuthTokenBridge`. | `routes/auth.py` (`get_current_user` raises 401/403), `utils/jwt.py`, `frontend/src/components/layout/Navbar.tsx`, `frontend/src/lib/api.ts`. |
 | **Cross-Tenant Document Leakage** | Critical | Fail-closed `org_id` checks on `list_contracts`, `check_contract_access`, `policies`, `LegalMultiVectorRetriever` (`contract_id` required), and LangGraph `/graph/*` + `/tasks/*` routes. | `services/contracts.py`, `services/rbac.py`, `services/policies.py`, `services/multi_vector_retriever.py`, `routes/contracts.py`. |
 | **Server-Side Request Forgery (SSRF)** | High | DNS resolution, IPv4-mapped IPv6 unwrapping, RFC 1918/loopback/link-local/metadata blocking, credential rejection, and disabled redirects on both `GET /settings/ollama/models` and `POST /settings/`. | `services/provider_manager.py` (`is_safe_ollama_url`), `routes/settings.py`. |
 | **HKDF Secret Derivation & Fail-Closed Vault** | High | Full-entropy HKDF-SHA256 Fernet key derivation and `CredentialDecryptionError` on tampered/invalid ciphertext; centralized `Settings` fail-closed outside `development`/`test`. | `utils/security.py`, `utils/jwt.py`, `app/config.py`. |
@@ -504,8 +486,8 @@ erDiagram
 | **Unbounded File Uploads & File Types** | Medium | Whitelisted extensions (`.pdf`, `.docx`, `.txt`), streamed 25MB max upload check, and `<= 255`-char filename sanitization. | `routes/contracts.py`. |
 | **Prometheus Cardinality Explosion & Metrics Auth** | Medium | Normalized metric endpoint labels to route templates (`request.scope.get("route").path`) and protected `GET /metrics` with authentication. | `main.py`, `routes/metrics.py`. |
 | **Permissive Wildcard CORS** | Medium | Disallowed `*` origins with `allow_credentials=True`; bound to explicit origins via `CORS_ORIGINS`. | [`main.py`](file:///home/gagan-ahlawat/Projects/docusage/backend/src/backend/app/main.py#L41). |
-| **Weak Production Default Secrets** | High | Raised `RuntimeError` on startup in production if `JWT_SECRET` or `SECRET_KEY` is not explicitly set. | [`utils/jwt.py`](file:///home/gagan-ahlawat/Projects/docusage/backend/src/backend/app/utils/jwt.py#L7), [`utils/security.py`](file:///home/gagan-ahlawat/Projects/docusage/backend/src/backend/app/utils/security.py#L13). |
-| **OTP Code Exposure in Logs** | Low | Redacted verification OTP codes in application logs (`[REDACTED]`). | [`services/auth.py`](file:///home/gagan-ahlawat/Projects/docusage/backend/src/backend/app/services/auth.py#L122). |
+| **Weak Production Default Secrets** | High | Raised `RuntimeError` on startup in production if `SECRET_KEY` is not explicitly set; `verify_clerk_token` fails closed if `CLERK_ISSUER` is missing. | `utils/security.py`, `utils/jwt.py`. |
+| **Webhook Signature Replay & Spoofing** | Medium | Enforced Svix HMAC-SHA256 signature verification (`CLERK_WEBHOOK_SECRET`) with 300s timestamp tolerance on `POST /auth/webhooks/clerk`. | `services/auth.py` (`verify_svix_webhook`). |
 
 ---
 
@@ -542,22 +524,16 @@ All developers and agent workflows modifying this repository must adhere to the 
 1. **`CHANGELOG.md` Updates**: Any commit must append an entry with the exact date and time (including timezone offset) categorizing changes under `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, or `Security`.
 2. **`README.md` & `ARCHITECTURE.md` Synchronization**: Architectural updates, new routes, and feature enhancements must be updated synchronously to prevent documentation drift.
 
-### 10.3 Authentication, Profile Workspace & Session Lifecycle Architecture 👤
-The authentication and user management system is architected around passwordless verification, fine-grained profile telemetry, and explicit session revocation:
-- **Dual-Mode Auth Portal (`/login`, `/signup`)**:
-  - Encapsulated within `AuthForm.tsx`, supporting fluid client-side switching between sign-in and account creation modes.
-  - Generates 6-digit email OTPs stored hashed in `auth_otp_codes` with 10-minute expiry and rate limiting.
-  - Issues 30-minute Access JWTs and 7-day Refresh JWTs with rotating family tracking.
-- **Global Logout & Device Session Invalidation (`/logout`)**:
-  - `POST /auth/logout` sets `is_revoked = TRUE` on the active refresh token family.
-  - Multi-device management (`GET /auth/sessions`, `POST /auth/sessions/revoke`, `POST /auth/sessions/revoke-all`) allows users to monitor active device sessions and terminate sessions remotely.
-  - Dedicated `/logout` route clears client-side tokens and storage, providing an automated 3-second redirect back to `/login`.
+### 10.3 Authentication, Workspaces & Profile Architecture 👤
+The authentication and workspace system is built on `@clerk/nextjs`, multi-workspace switching, and role-assigned invitations:
+- **Clerk Auth Portals (`/login`, `/signup`, `/logout`)**:
+  - `/login` and `/signup` render Clerk's `<SignIn />` and `<SignUp />` components; `clerkMiddleware` protects application routes while allowing public access to `/login`, `/signup`, `/logout`, `/invite(.*)`, and `/__clerk(.*)`.
+  - `AuthTokenBridge` binds Clerk's `getToken()` to `frontend/src/lib/api.ts`, attaching `Authorization: Bearer <token>` and `X-Org-Id` on every backend request.
+  - `/logout` and `Navbar` invoke `useClerk().signOut()` and clear client-side workspace state.
+- **Workspaces & Invitations (`/invite/[token]`, `/admin/roles`)**:
+  - Users can switch between personal and organization workspaces (`GET /orgs`, `POST /orgs`) or accept invitations via `/invite/[token]` (`POST /invitations/{token}/accept`) or pending email-matched invites (`GET /invitations/pending`).
 - **Executive Legal Profile Workspace (`/profile`)**:
-  - Multi-tabbed executive dashboard organized into four distinct operational panes:
-    1. **Identity & Credentials**: Name, legal title, department, telephone, and biography.
-    2. **Jurisdictions & Clearance**: Visualized seniority badge ($P1 \dots P100$), administrative clearance status, and jurisdictional tags (Delaware, New York, California, UK, EU).
-    3. **Audit & Review Preferences**: Custom toggles for auto-expanding deviations, strict quote verification, email notifications, and default AI model provider.
-    4. **Active Sessions**: Monitored active devices with browser/IP diagnostics and per-device or global revocation actions.
+  - Backed by `GET /auth/profile` and `PUT /auth/profile`, displaying identity & credentials, seniority badge ($P1 \dots P100$), jurisdictional tags, audit preferences, and Clerk sign-out controls.
 
 ### 10.4 Container Architecture, Multi-Stage Builds & BuildKit Optimization ⚡
 Docusage implements an optimized containerization strategy focused on minimal build latency, small runtime footprints, and deterministic startup sequencing:
