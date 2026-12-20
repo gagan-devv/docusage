@@ -25,7 +25,6 @@ LOCK_FILE="${DEPLOY_DIR}/deploy.lock"
 COMPOSE_FILE="${ROOT_DIR}/docker-compose.yml"
 BRANCH="${DEPLOY_BRANCH:-main}"
 REMOTE="${DEPLOY_REMOTE:-origin}"
-CANARY_PORT="${CANARY_PORT:-8001}"
 HEALTH_TIMEOUT_SECONDS="${HEALTH_TIMEOUT_SECONDS:-60}"
 
 FORCE=0
@@ -79,6 +78,26 @@ cleanup_canary() {
   if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$canary_name"; then
     docker rm -f "$canary_name" >/dev/null 2>&1 || true
   fi
+}
+
+wait_for_container_health() {
+  local container_name="$1"
+  local timeout="$2"
+  local elapsed=0
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "[dry-run] wait_for_container_health $container_name (timeout=${timeout}s)"
+    return 0
+  fi
+
+  while (( elapsed < timeout )); do
+    if docker exec "$container_name" python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+    elapsed=$((elapsed + 2))
+  done
+  return 1
 }
 
 wait_for_health() {
@@ -195,14 +214,14 @@ deploy_once() {
     fi
   fi
 
-  # 3. Spin up staged canary container on the compose network while old :8000 remains live
+  # 3. Spin up staged canary container on the compose network (no host port binding) while old :8000 remains live
   local canary_name="docusage-backend-canary"
   local network_name="${compose_project}_default"
   cleanup_canary "$canary_name"
 
-  log "Spinning up staged canary container ${canary_name} on 127.0.0.1:${CANARY_PORT}..."
+  log "Spinning up staged canary container ${canary_name} on network ${network_name} (no host port)..."
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    log "[dry-run] Would start ${canary_name} on network ${network_name} and verify http://127.0.0.1:${CANARY_PORT}/health"
+    log "[dry-run] Would start ${canary_name} on network ${network_name} and verify internal http://localhost:8000/health"
   else
     local env_args=()
     if [[ -f "${ROOT_DIR}/.env" ]]; then
@@ -211,12 +230,11 @@ deploy_once() {
     docker run -d \
       --name "$canary_name" \
       --network "$network_name" \
-      -p "127.0.0.1:${CANARY_PORT}:8000" \
       "${env_args[@]}" \
       -v "${ROOT_DIR}/data:/app/data" \
       "docusage-backend:${target_sha:0:8}" >/dev/null
 
-    if ! wait_for_health "http://127.0.0.1:${CANARY_PORT}/health" "$HEALTH_TIMEOUT_SECONDS"; then
+    if ! wait_for_container_health "$canary_name" "$HEALTH_TIMEOUT_SECONDS"; then
       log "ERROR: Canary container failed healthcheck; keeping previous backend running!"
       docker logs --tail 50 "$canary_name" || true
       cleanup_canary "$canary_name"
