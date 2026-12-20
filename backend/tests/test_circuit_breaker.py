@@ -418,6 +418,91 @@ def test_db_wired_to_database_circuit_breaker(monkeypatch):
         assert exc_info.value.error_code == "CIRCUIT_OPEN"
 
 
+def test_db_query_execution_uses_and_trips_database_circuit_breaker(monkeypatch):
+    monkeypatch.setattr(settings, "circuit_breaker_failure_threshold", 2)
+    monkeypatch.setattr(settings, "circuit_breaker_max_retries", 1)
+    monkeypatch.setattr(settings, "circuit_breaker_base_backoff_seconds", 0.0)
+
+    raw_cursor = MagicMock()
+    raw_cursor.execute.side_effect = ConnectionError("query connection reset")
+    raw_conn = MagicMock()
+    raw_conn.closed = 0
+    raw_conn.cursor.return_value = raw_cursor
+
+    mock_pool = MagicMock()
+    mock_pool.getconn.return_value = raw_conn
+
+    with patch.object(db_utils, "get_connection_pool", return_value=mock_pool), \
+         patch.object(db_utils, "register_vector"), \
+         patch.object(db_utils, "connection_pool", mock_pool):
+        conn = db_utils.get_db_connection()
+        cursor = conn.cursor()
+
+        for _ in range(2):
+            with pytest.raises(ConnectionError):
+                cursor.execute("SELECT 1")
+
+        # 2 logical failures * (1 initial + 1 retry) = 4 raw execute calls
+        assert raw_cursor.execute.call_count == 4
+
+        with pytest.raises(CircuitOpenError) as exc_info:
+            cursor.execute("SELECT 1")
+        assert exc_info.value.dependency == "database"
+        assert exc_info.value.error_code == "CIRCUIT_OPEN"
+        assert raw_cursor.execute.call_count == 4
+
+        db_utils.release_db_connection(conn)
+        mock_pool.putconn.assert_called_once_with(raw_conn)
+
+
+@pytest.mark.asyncio
+async def test_services_query_execution_trips_database_circuit_breaker(monkeypatch):
+    from src.backend.app.services import contracts as contracts_svc
+    from src.backend.app.services import rag as rag_svc
+
+    monkeypatch.setattr(settings, "circuit_breaker_failure_threshold", 2)
+    monkeypatch.setattr(settings, "circuit_breaker_max_retries", 0)
+
+    broken_cursor = MagicMock()
+    broken_cursor.execute.side_effect = TimeoutError("db query timeout")
+    broken_conn = MagicMock()
+    broken_conn.cursor.return_value = broken_cursor
+
+    with patch.object(contracts_svc, "get_db_connection", return_value=broken_conn), \
+         patch.object(contracts_svc, "release_db_connection"):
+        for _ in range(2):
+            with pytest.raises(TimeoutError):
+                await contracts_svc.get_contract("00000000-0000-0000-0000-000000000001")
+
+        with pytest.raises(CircuitOpenError) as exc_info:
+            await contracts_svc.get_contract("00000000-0000-0000-0000-000000000001")
+        assert exc_info.value.dependency == "database"
+
+    # Reset breaker and verify rag.py query path also routes through database breaker
+    from src.backend.app.services.circuit_breaker import reset_all_circuit_breakers
+    reset_all_circuit_breakers()
+
+    with patch.object(rag_svc, "get_db_connection", return_value=broken_conn), \
+         patch.object(rag_svc, "release_db_connection"), \
+         patch.object(rag_svc, "get_active_embedding_model", return_value="local:all-mpnet-base-v2"), \
+         patch.object(rag_svc, "embed_query", return_value=[0.1, 0.2]):
+        for _ in range(2):
+            with pytest.raises(rag_svc.RetrievalError):
+                rag_svc.retrieve_relevant_chunks_with_metadata(
+                    "liability",
+                    "00000000-0000-0000-0000-000000000001",
+                    org_id="00000000-0000-0000-0000-000000000002",
+                )
+
+        with pytest.raises(CircuitOpenError) as exc_info:
+            rag_svc.retrieve_relevant_chunks_with_metadata(
+                "liability",
+                "00000000-0000-0000-0000-000000000001",
+                org_id="00000000-0000-0000-0000-000000000002",
+            )
+        assert exc_info.value.dependency == "database"
+
+
 @pytest.mark.asyncio
 async def test_analyzer_returns_canonical_failed_shape_on_circuit_open(monkeypatch):
     monkeypatch.setattr(settings, "enable_multi_vector", False)

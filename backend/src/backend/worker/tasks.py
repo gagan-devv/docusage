@@ -1,10 +1,10 @@
-from datetime import datetime, timezone
 import json
 import logging
 import os
 from typing import Any, Optional
 from src.backend.worker.celery_app import celery_app
 from src.backend.app.config import settings
+from src.backend.app.services.contracts import execute_ingestion_status_update
 from src.backend.app.services.storage import (
     StorageTransientError,
     materialize_contract_for_reading,
@@ -19,45 +19,13 @@ from src.backend.app.utils.db import get_db_connection, release_db_connection
 logger = logging.getLogger("docusage.worker")
 
 
-def _update_ingestion_status(
-    cursor: Any,
-    contract_id: Any,
-    status: str,
-    error: Optional[str] = None,
-) -> None:
-    updated_at = datetime.now(timezone.utc).isoformat()
-    clean_error = str(error).strip()[:2000] if error else None
-    if clean_error is None:
-        cursor.execute(
-            """
-            UPDATE contracts
-            SET ingestion_status = %s,
-                metadata = (COALESCE(metadata, '{}'::jsonb) - 'ingestion_error')
-                           || jsonb_build_object('ingestion_updated_at', %s)
-            WHERE id = %s
-            """,
-            (status, updated_at, str(contract_id)),
-        )
-    else:
-        cursor.execute(
-            """
-            UPDATE contracts
-            SET ingestion_status = %s,
-                metadata = COALESCE(metadata, '{}'::jsonb)
-                           || jsonb_build_object('ingestion_error', %s, 'ingestion_updated_at', %s)
-            WHERE id = %s
-            """,
-            (status, clean_error, updated_at, str(contract_id)),
-        )
-
-
 def _mark_processing(contract_id: Any) -> None:
     """Persist ingestion_status='processing' and clear stale errors before work begins."""
     conn = None
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
-        _update_ingestion_status(cursor, contract_id, "processing", error=None)
+        execute_ingestion_status_update(cursor, contract_id, "processing", ingestion_error=None)
         conn.commit()
         cursor.close()
     except Exception as status_err:
@@ -154,7 +122,7 @@ def ingest_contract_with_parents(
         if not child_chunks:
             conn = get_db_connection()
             cursor = conn.cursor()
-            _update_ingestion_status(cursor, contract_id, "completed")
+            execute_ingestion_status_update(cursor, contract_id, "completed")
             conn.commit()
             cursor.close()
             return 0
@@ -224,7 +192,7 @@ def ingest_contract_with_parents(
                 ),
             )
 
-        _update_ingestion_status(cursor, contract_id, "completed")
+        execute_ingestion_status_update(cursor, contract_id, "completed")
         conn.commit()
         cursor.close()
         return len(child_chunks)
@@ -237,7 +205,7 @@ def ingest_contract_with_parents(
             else:
                 conn.rollback()
             err_cursor = conn.cursor()
-            _update_ingestion_status(err_cursor, contract_id, "failed", error=error_message)
+            execute_ingestion_status_update(err_cursor, contract_id, "failed", ingestion_error=error_message)
             conn.commit()
             err_cursor.close()
         except Exception as status_err:

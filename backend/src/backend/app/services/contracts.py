@@ -1,8 +1,8 @@
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
-from src.backend.app.utils.db import get_db_connection, release_db_connection
+from typing import Any, Optional
+from src.backend.app.utils.db import get_db_connection, get_guarded_cursor, release_db_connection
 from src.backend.app.models.contracts import ContractResponse, EvalResponse
 
 
@@ -50,7 +50,7 @@ async def save_contract(
 ) -> ContractResponse:
     conn = get_db_connection()
     try:
-        cursor = conn.cursor()
+        cursor = get_guarded_cursor(conn)
         if contract_id:
             cursor.execute(
                 """
@@ -77,6 +77,48 @@ async def save_contract(
         release_db_connection(conn)
 
 
+_UNSET = object()
+
+
+def execute_ingestion_status_update(
+    cursor: Any,
+    contract_id: Any,
+    ingestion_status: str,
+    *,
+    task_id: Any = _UNSET,
+    ingestion_error: Optional[str] = None,
+) -> None:
+    """Execute the shared ingestion_status and metadata JSONB update on an open cursor."""
+    updated_at = datetime.now(timezone.utc).isoformat()
+    clean_error = str(ingestion_error).strip()[:2000] if ingestion_error else None
+
+    set_clauses = ["ingestion_status = %s"]
+    params: list[Any] = [ingestion_status]
+
+    if task_id is not _UNSET:
+        set_clauses.append("task_id = %s")
+        params.append(task_id)
+
+    if clean_error is None:
+        set_clauses.append(
+            "metadata = (COALESCE(metadata, '{}'::jsonb) - 'ingestion_error') "
+            "|| jsonb_build_object('ingestion_updated_at', %s)"
+        )
+        params.append(updated_at)
+    else:
+        set_clauses.append(
+            "metadata = COALESCE(metadata, '{}'::jsonb) "
+            "|| jsonb_build_object('ingestion_error', %s, 'ingestion_updated_at', %s)"
+        )
+        params.extend([clean_error, updated_at])
+
+    params.append(str(contract_id))
+    cursor.execute(
+        f"UPDATE contracts SET {', '.join(set_clauses)} WHERE id = %s",
+        tuple(params),
+    )
+
+
 async def update_contract_ingestion_state(
     contract_id: str,
     ingestion_status: str,
@@ -84,35 +126,16 @@ async def update_contract_ingestion_state(
     ingestion_error: Optional[str] = None,
 ) -> None:
     """Persist ingestion_status, task_id, ingestion_error, and updated timestamp for a contract."""
-    updated_at = datetime.now(timezone.utc).isoformat()
-    clean_error = str(ingestion_error)[:2000] if ingestion_error else None
     conn = get_db_connection()
     try:
-        cursor = conn.cursor()
-        if clean_error is None:
-            cursor.execute(
-                """
-                UPDATE contracts
-                SET ingestion_status = %s,
-                    task_id = %s,
-                    metadata = (COALESCE(metadata, '{}'::jsonb) - 'ingestion_error')
-                               || jsonb_build_object('ingestion_updated_at', %s)
-                WHERE id = %s
-                """,
-                (ingestion_status, task_id, updated_at, str(contract_id)),
-            )
-        else:
-            cursor.execute(
-                """
-                UPDATE contracts
-                SET ingestion_status = %s,
-                    task_id = %s,
-                    metadata = COALESCE(metadata, '{}'::jsonb)
-                               || jsonb_build_object('ingestion_error', %s, 'ingestion_updated_at', %s)
-                WHERE id = %s
-                """,
-                (ingestion_status, task_id, clean_error, updated_at, str(contract_id)),
-            )
+        cursor = get_guarded_cursor(conn)
+        execute_ingestion_status_update(
+            cursor,
+            contract_id,
+            ingestion_status,
+            task_id=task_id,
+            ingestion_error=ingestion_error,
+        )
         conn.commit()
         cursor.close()
     finally:
@@ -128,7 +151,7 @@ async def get_contract(contract_id: str) -> Optional[ContractResponse]:
 
     conn = get_db_connection()
     try:
-        cursor = conn.cursor()
+        cursor = get_guarded_cursor(conn)
         cursor.execute(
             "SELECT id, name, file_path, metadata, created_at, ingestion_status, task_id FROM contracts WHERE id = %s",
             (valid_uuid,)
@@ -146,7 +169,7 @@ async def get_contract_by_task_id(task_id: str) -> Optional[ContractResponse]:
         return None
     conn = get_db_connection()
     try:
-        cursor = conn.cursor()
+        cursor = get_guarded_cursor(conn)
         cursor.execute(
             "SELECT id, name, file_path, metadata, created_at, ingestion_status, task_id FROM contracts WHERE task_id = %s",
             (task_id,)
@@ -171,7 +194,7 @@ async def list_contracts(
 
     conn = get_db_connection()
     try:
-        cursor = conn.cursor()
+        cursor = get_guarded_cursor(conn)
         if is_admin:
             cursor.execute(
                 "SELECT id, name, file_path, metadata, created_at, ingestion_status, task_id "
@@ -229,7 +252,7 @@ async def delete_contract(contract_id: str) -> bool:
 
     conn = get_db_connection()
     try:
-        cursor = conn.cursor()
+        cursor = get_guarded_cursor(conn)
         cursor.execute("SELECT file_path FROM contracts WHERE id = %s", (valid_uuid,))
         row = cursor.fetchone()
         file_path = row[0] if row else None
@@ -255,7 +278,7 @@ async def get_contract_evals(contract_id: str) -> list[EvalResponse]:
 
     conn = get_db_connection()
     try:
-        cursor = conn.cursor()
+        cursor = get_guarded_cursor(conn)
         cursor.execute(
             "SELECT id, contract_id, metric_name, value, timestamp FROM evals WHERE contract_id = %s ORDER BY timestamp DESC",
             (valid_uuid,)
@@ -284,7 +307,7 @@ async def get_contract_clauses_list(contract_id: str) -> list[dict]:
 
     conn = get_db_connection()
     try:
-        cursor = conn.cursor()
+        cursor = get_guarded_cursor(conn)
         cursor.execute(
             "SELECT id, contract_id, text, clause_type, entities FROM clauses WHERE contract_id = %s ORDER BY id ASC",
             (valid_uuid,)

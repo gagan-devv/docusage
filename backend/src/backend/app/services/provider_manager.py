@@ -4,7 +4,7 @@ import httpx
 from typing import Dict, Any, List, Optional, Union
 from urllib.parse import urlparse
 from src.backend.app.config import settings
-from src.backend.app.utils.db import get_db_connection, release_db_connection
+from src.backend.app.utils.db import get_db_connection, get_guarded_cursor, release_db_connection
 from src.backend.app.utils.security import encrypt_api_key, decrypt_api_key, mask_api_key
 from src.backend.app.services.rate_limiter import resolve_funding_mode
 
@@ -219,7 +219,7 @@ async def save_provider_setting(
 
     conn = get_db_connection()
     try:
-        cursor = conn.cursor()
+        cursor = get_guarded_cursor(conn)
         clear_key = api_key is not None and api_key.strip() == ""
         encrypted = encrypt_api_key(api_key) if (api_key is not None and not clear_key) else None
         target_ollama_url = ollama_base_url or get_ollama_base_url()
@@ -283,7 +283,7 @@ def get_active_decrypted_api_key(org_id: Optional[str] = None) -> str:
     """Fetch and decrypt the API key for the active user_settings row (optionally scoped by org_id)."""
     conn = get_db_connection()
     try:
-        cursor = conn.cursor()
+        cursor = get_guarded_cursor(conn)
         if org_id:
             cursor.execute(
                 "SELECT encrypted_api_key FROM user_settings WHERE org_id = %s AND is_active = TRUE LIMIT 1",
@@ -304,7 +304,7 @@ def get_active_decrypted_api_key(org_id: Optional[str] = None) -> str:
 async def get_active_setting(org_id: Optional[str] = None) -> Dict[str, Any]:
     conn = get_db_connection()
     try:
-        cursor = conn.cursor()
+        cursor = get_guarded_cursor(conn)
         if org_id:
             cursor.execute(
                 "SELECT id, provider, selected_llm, selected_embedding, encrypted_api_key, ollama_base_url, is_active, updated_at FROM user_settings WHERE org_id = %s AND is_active = TRUE LIMIT 1",

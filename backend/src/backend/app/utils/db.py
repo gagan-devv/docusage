@@ -48,6 +48,59 @@ def init_db_pool() -> psycopg2.pool.ThreadedConnectionPool:
     return get_connection_pool()
 
 
+class CircuitBreakerCursor:
+    """Cursor proxy that routes SQL execution through the 'database' circuit breaker."""
+
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def execute(self, *args, **kwargs):
+        return execute_db_operation(self._cursor.execute, *args, **kwargs)
+
+    def executemany(self, *args, **kwargs):
+        return execute_db_operation(self._cursor.executemany, *args, **kwargs)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+
+class CircuitBreakerConnection:
+    """Connection proxy whose cursors and commits run through the 'database' circuit breaker."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def cursor(self, *args, **kwargs):
+        return CircuitBreakerCursor(self._conn.cursor(*args, **kwargs))
+
+    def commit(self):
+        return execute_db_operation(self._conn.commit)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return self._conn.__exit__(exc_type, exc_val, exc_tb)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def get_guarded_cursor(conn, *args, **kwargs) -> CircuitBreakerCursor:
+    """Return a cursor wrapped with the 'database' circuit breaker."""
+    cursor = conn.cursor(*args, **kwargs)
+    if isinstance(cursor, CircuitBreakerCursor):
+        return cursor
+    return CircuitBreakerCursor(cursor)
+
+
 def get_db_connection():
     """Check out a pooled connection, discard stale ones, and register pgvector."""
 
@@ -65,10 +118,10 @@ def get_db_connection():
                 continue
             try:
                 register_vector(conn)
-                return conn
+                return CircuitBreakerConnection(conn)
             except (ValueError, psycopg2.ProgrammingError) as exc:
                 logger.debug("pgvector registration skipped (extension may not exist yet): %s", exc)
-                return conn
+                return CircuitBreakerConnection(conn)
             except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
                 last_exc = exc
                 logger.warning("Discarding stale pooled DB connection: %s", exc)
@@ -94,23 +147,25 @@ def release_db_connection(conn) -> None:
     if connection_pool is None or conn is None:
         return
 
-    if getattr(conn, "closed", 0):
+    raw_conn = getattr(conn, "_conn", conn)
+
+    if getattr(raw_conn, "closed", 0):
         try:
-            connection_pool.putconn(conn, close=True)
+            connection_pool.putconn(raw_conn, close=True)
         except Exception:
             pass
         return
 
     try:
-        conn.rollback()
+        raw_conn.rollback()
     except Exception:
         try:
-            connection_pool.putconn(conn, close=True)
+            connection_pool.putconn(raw_conn, close=True)
         except Exception:
             pass
         return
 
-    connection_pool.putconn(conn)
+    connection_pool.putconn(raw_conn)
 
 
 def close_db_pool() -> None:
