@@ -66,6 +66,15 @@ class Settings(BaseSettings):
         default=8.0, validation_alias="CIRCUIT_BREAKER_MAX_BACKOFF_SECONDS"
     )
 
+    # Platform & BYOK Rate Limits (Package G)
+    platform_rpm_limit_workspace: int = Field(default=60, validation_alias="PLATFORM_RPM_LIMIT_WORKSPACE")
+    platform_rpm_limit_user: int = Field(default=30, validation_alias="PLATFORM_RPM_LIMIT_USER")
+    platform_tpd_limit_workspace: int = Field(default=500_000, validation_alias="PLATFORM_TPD_LIMIT_WORKSPACE")
+    platform_tpd_limit_user: int = Field(default=200_000, validation_alias="PLATFORM_TPD_LIMIT_USER")
+    platform_max_concurrent_audits_workspace: int = Field(default=5, validation_alias="PLATFORM_MAX_CONCURRENT_AUDITS_WORKSPACE")
+    platform_max_concurrent_audits_user: int = Field(default=3, validation_alias="PLATFORM_MAX_CONCURRENT_AUDITS_USER")
+    byok_max_concurrent_per_provider: int = Field(default=10, validation_alias="BYOK_MAX_CONCURRENT_PER_PROVIDER")
+
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),
         env_file_encoding="utf-8",

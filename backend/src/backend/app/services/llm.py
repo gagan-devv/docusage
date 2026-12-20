@@ -18,6 +18,11 @@ from src.backend.app.services.provider_manager import (
     get_active_setting,
     is_safe_ollama_url,
 )
+from src.backend.app.services.rate_limiter import (
+    RateLimitExceededError,
+    rate_limiter,
+    resolve_funding_mode,
+)
 from src.backend.app.utils.db import get_db_connection, release_db_connection
 from src.backend.app.utils.security import decrypt_api_key
 
@@ -307,10 +312,10 @@ class HFInferenceService:
                 if not raw_content:
                     raise LLMResponseError("Non-JSON response")
                 return self._extract_json(raw_content)
-            except (CircuitOpenError, LLMResponseError):
+            except (CircuitOpenError, LLMResponseError, RateLimitExceededError):
                 raise
             except Exception as exc:
-                if is_rate_limit_exceeded_error(exc):
+                if is_rate_limit_exceeded_error(exc) or type(exc).__name__ == "RetryExhaustedError":
                     raise
                 last_error = exc
                 logger.warning(
@@ -331,6 +336,7 @@ class HFInferenceService:
         max_tokens: int = 1500,
         temperature: float = 0.1,
         org_id: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Generate structured JSON response from the active LLM provider, failing closed."""
         try:
@@ -340,6 +346,25 @@ class HFInferenceService:
             raise LLMUnavailableError(f"Failed to load active provider setting: {exc}") from exc
 
         provider = str(active_setting.get("provider") or "local").strip().lower()
+        funding_mode = resolve_funding_mode(active_setting)
+        target_model = model or active_setting.get("selected_llm") or self.default_model
+
+        logger.info(
+            "Invoking LLM provider",
+            extra={
+                "provider": provider,
+                "model": target_model,
+                "funding_mode": funding_mode.value,
+                "org_id": org_id,
+                "user_id": user_id,
+            },
+        )
+
+        rate_limiter.check_and_consume_request(
+            funding_mode=funding_mode,
+            workspace_id=org_id,
+            user_id=user_id,
+        )
 
         if provider in ("openai", "anthropic", "gemini", "ollama"):
             target_model = model or active_setting.get("selected_llm") or self.default_model
@@ -356,27 +381,61 @@ class HFInferenceService:
                     active_setting=active_setting,
                     org_id=org_id,
                 )
-                return self._extract_json(raw_content)
+                parsed = self._extract_json(raw_content)
+                estimated_tokens = max(
+                    1,
+                    (len(system_prompt) + len(user_prompt) + len(raw_content)) // 4,
+                )
+                rate_limiter.record_token_usage(
+                    funding_mode=funding_mode,
+                    workspace_id=org_id,
+                    user_id=user_id,
+                    tokens=estimated_tokens,
+                )
+                return parsed
 
-            try:
-                return await breaker.acall(_invoke_and_parse)
-            except (CircuitOpenError, LLMUnavailableError, LLMResponseError):
-                raise
-            except Exception as exc:
-                if is_rate_limit_exceeded_error(exc):
+            async with rate_limiter.provider_slot(
+                funding_mode=funding_mode,
+                workspace_id=org_id,
+                user_id=user_id,
+                provider=provider,
+            ):
+                try:
+                    return await breaker.acall(_invoke_and_parse)
+                except (CircuitOpenError, LLMUnavailableError, LLMResponseError, RateLimitExceededError):
                     raise
-                raise LLMUnavailableError(
-                    f"LLM provider '{provider}' failed after retries: {exc}"
-                ) from exc
+                except Exception as exc:
+                    if is_rate_limit_exceeded_error(exc) or type(exc).__name__ == "RetryExhaustedError":
+                        raise
+                    raise LLMUnavailableError(
+                        f"LLM provider '{provider}' failed after retries: {exc}"
+                    ) from exc
 
         if provider == "local":
-            return await self._invoke_hf_provider(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                model=model,
-                max_tokens=max_tokens,
-                temperature=temperature,
-            )
+            async with rate_limiter.provider_slot(
+                funding_mode=funding_mode,
+                workspace_id=org_id,
+                user_id=user_id,
+                provider=provider,
+            ):
+                result = await self._invoke_hf_provider(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    model=model,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                )
+                estimated_tokens = max(
+                    1,
+                    (len(system_prompt) + len(user_prompt) + len(json.dumps(result))) // 4,
+                )
+                rate_limiter.record_token_usage(
+                    funding_mode=funding_mode,
+                    workspace_id=org_id,
+                    user_id=user_id,
+                    tokens=estimated_tokens,
+                )
+                return result
 
         raise ProviderNotConfiguredError(f"Unsupported LLM provider: {provider}")
 

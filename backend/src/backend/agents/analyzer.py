@@ -18,6 +18,12 @@ from src.backend.app.services.crag import (
 from src.backend.app.services.llm import ProviderNotConfiguredError
 from src.backend.app.services.provider_manager import get_active_setting
 from src.backend.app.services.rag import retrieve_relevant_chunks_with_metadata
+from src.backend.app.services.rate_limiter import (
+    FundingMode,
+    RateLimitExceededError,
+    rate_limiter,
+    resolve_funding_mode,
+)
 from src.backend.app.utils.db import get_db_connection, release_db_connection
 from src.backend.app.utils.metrics import contract_evaluations_total
 from src.backend.app.utils.tracking import track_contract_evaluation
@@ -52,6 +58,7 @@ class ContractAnalysisState(TypedDict):
     org_id: Optional[str]
     initiated_by_user_id: Optional[str]
     audit_mode: str
+    funding_mode: str
     rules: List[Dict[str, Any]]
     retrieved_clauses: Dict[str, List[str]]
     candidate_chunks: Dict[str, List[Dict[str, Any]]]
@@ -254,7 +261,11 @@ async def retriever_node(state: ContractAnalysisState) -> Dict[str, Any]:
                 "errors": [*state.get("errors", []), err_msg],
             }
         except Exception as exc:
-            err_msg = f"Retrieval failed for rule '{r_name}': {exc}"
+            if type(exc).__name__ in ("CircuitOpenError", "RetryExhaustedError"):
+                raise
+            is_rate_limit = isinstance(exc, RateLimitExceededError)
+            err_msg = str(exc) if is_rate_limit else f"Retrieval failed for rule '{r_name}': {exc}"
+            err_code = exc.error_code if is_rate_limit else "RETRIEVAL_ERROR"
             logger.error(err_msg)
             return {
                 "rules": rules,
@@ -265,7 +276,7 @@ async def retriever_node(state: ContractAnalysisState) -> Dict[str, Any]:
                 "status": "FAILED",
                 "error": err_msg,
                 "failure_reason": err_msg,
-                "error_code": "RETRIEVAL_ERROR",
+                "error_code": err_code,
                 "awaiting_human_decision": False,
                 "errors": [*state.get("errors", []), err_msg],
             }
@@ -420,7 +431,11 @@ async def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
                     "human_feedback": None,
                 }
             except Exception as exc:
-                err_msg = f"Refinement failed: {exc}"
+                if type(exc).__name__ in ("CircuitOpenError", "RetryExhaustedError"):
+                    raise
+                is_rate_limit = isinstance(exc, RateLimitExceededError)
+                err_msg = str(exc) if is_rate_limit else f"Refinement failed: {exc}"
+                err_code = exc.error_code if is_rate_limit else "AUDIT_ERROR"
                 logger.error(err_msg)
                 return {
                     "risk_score": None,
@@ -428,7 +443,7 @@ async def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
                     "status": "FAILED",
                     "error": err_msg,
                     "failure_reason": err_msg,
-                    "error_code": "AUDIT_ERROR",
+                    "error_code": err_code,
                     "awaiting_human_decision": False,
                     "errors": [*state.get("errors", []), err_msg],
                     "human_action": None,
@@ -459,7 +474,11 @@ async def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
                 "errors": [*state.get("errors", []), err_msg],
             }
         except Exception as exc:
-            err_msg = f"CRAG audit pipeline failed: {exc}"
+            if type(exc).__name__ in ("CircuitOpenError", "RetryExhaustedError"):
+                raise
+            is_rate_limit = isinstance(exc, RateLimitExceededError)
+            err_msg = str(exc) if is_rate_limit else f"CRAG audit pipeline failed: {exc}"
+            err_code = exc.error_code if is_rate_limit else "AUDIT_ERROR"
             logger.error(err_msg)
             return {
                 "crag_findings": [],
@@ -470,7 +489,7 @@ async def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
                 "status": "FAILED",
                 "error": err_msg,
                 "failure_reason": err_msg,
-                "error_code": "AUDIT_ERROR",
+                "error_code": err_code,
                 "awaiting_human_decision": False,
                 "errors": [*state.get("errors", []), err_msg],
             }
@@ -703,11 +722,13 @@ class ContractAnalysisEngine:
             and (not failure_reason)
             and (len(crag_findings) > 0)
         )
+        raw_state.setdefault("awaiting_human_decision", awaiting_human_decision)
         raw_state["awaiting_human_decision"] = awaiting_human_decision
         raw_state.setdefault("failure_reason", failure_reason)
         raw_state.setdefault("error_code", error_code)
         raw_state.setdefault("risk_score", None)
         raw_state.setdefault("compliance_score", None)
+        raw_state.setdefault("funding_mode", FundingMode.BYOK.value)
 
         top_status = "AWAITING_HUMAN_DECISION" if awaiting_human_decision else status
         return {
@@ -717,6 +738,7 @@ class ContractAnalysisEngine:
             "awaiting_human_decision": awaiting_human_decision,
             "failure_reason": failure_reason,
             "error_code": error_code,
+            "funding_mode": raw_state.get("funding_mode"),
             "next_step": next_nodes,
             "state": raw_state,
         }
@@ -732,6 +754,30 @@ class ContractAnalysisEngine:
         audit_mode: str = "standard",
     ) -> Dict[str, Any]:
         config = {"configurable": {"thread_id": thread_id}}
+        active_setting: Dict[str, Any] = {"provider": "local", "has_api_key": False}
+        try:
+            loaded = await get_active_setting(org_id=org_id)
+            if isinstance(loaded, dict):
+                active_setting = loaded
+        except Exception as exc:
+            logger.debug("Failed to load active setting in astart_review: %s", exc)
+
+        provider = str(active_setting.get("provider") or "local").strip().lower()
+        funding_mode = resolve_funding_mode(active_setting).value
+
+        logger.info(
+            "Starting contract analysis audit",
+            extra={
+                "contract_id": str(contract_id),
+                "policy_id": policy_id,
+                "thread_id": thread_id,
+                "org_id": org_id,
+                "user_id": initiated_by_user_id,
+                "provider": provider,
+                "funding_mode": funding_mode,
+            },
+        )
+
         initial_state: ContractAnalysisState = {
             "contract_id": contract_id,
             "policy_id": policy_id,
@@ -739,6 +785,7 @@ class ContractAnalysisEngine:
             "org_id": org_id,
             "initiated_by_user_id": initiated_by_user_id,
             "audit_mode": audit_mode,
+            "funding_mode": funding_mode,
             "rules": [],
             "retrieved_clauses": {},
             "candidate_chunks": {},
@@ -760,7 +807,13 @@ class ContractAnalysisEngine:
             "max_iterations": 3,
         }
 
-        await self.graph.ainvoke(initial_state, config)
+        async with rate_limiter.audit_slot(
+            funding_mode=funding_mode,
+            workspace_id=org_id,
+            user_id=initiated_by_user_id,
+            provider=provider,
+        ):
+            await self.graph.ainvoke(initial_state, config)
         snapshot = await self.graph.aget_state(config)
         resp = self._format_response(thread_id, snapshot)
         persist_thread_state(

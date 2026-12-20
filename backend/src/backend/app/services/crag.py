@@ -13,6 +13,7 @@ from src.backend.app.services.circuit_breaker import (
 )
 from src.backend.app.services.llm import ProviderNotConfiguredError, hf_service
 from src.backend.app.services.provider_manager import get_active_setting
+from src.backend.app.services.rate_limiter import RateLimitExceededError
 
 logger = logging.getLogger("docusage.crag")
 
@@ -341,11 +342,9 @@ Grade the retrieval quality of these chunks for this rule."""
             relevant_chunk_indices=final_indices,
             reasoning=str(raw_res.get("reasoning", "Graded by CRAG evaluator"))
         )
-    except (CRAGGradingError, ProviderNotConfiguredError, CircuitOpenError):
+    except (CRAGGradingError, ProviderNotConfiguredError, CircuitOpenError, RateLimitExceededError):
         raise
     except Exception as e:
-        if is_rate_limit_exceeded_error(e):
-            raise
         logger.error(f"CRAG grader failed closed for '{rule_name}': {e}")
         raise CRAGGradingError(f"CRAG grading failed for '{rule_name}': {e}") from e
 
@@ -560,11 +559,9 @@ Audit this covenant against the verified chunks."""
             rationale=str(raw_res.get("rationale", f"Evaluated against {rule_name}")),
             suggested_redline=raw_res.get("suggested_redline")
         )
-    except (ProviderNotConfiguredError, CircuitOpenError):
+    except (ProviderNotConfiguredError, CircuitOpenError, RateLimitExceededError):
         raise
     except Exception as e:
-        if is_rate_limit_exceeded_error(e):
-            raise
         logger.error(f"CRAG auditor failed closed for '{rule_name}': {e}")
         return CRAGFinding(
             rule_name=rule_name,
@@ -721,11 +718,9 @@ async def classify_contract_type(
             "confidence": _clamp_score(res.get("confidence", 0.9), default=0.9),
             "summary": res.get("summary", "Document analyzed")
         }
-    except (PolicyClassificationError, ProviderNotConfiguredError, CircuitOpenError):
+    except (PolicyClassificationError, ProviderNotConfiguredError, CircuitOpenError, RateLimitExceededError):
         raise
     except Exception as e:
-        if is_rate_limit_exceeded_error(e):
-            raise
         logger.error(f"Policy classification failed: {e}")
         raise PolicyClassificationError(f"Policy classification failed: {e}") from e
 
@@ -799,11 +794,9 @@ async def refine_findings_with_feedback(
             "risk_score": recalc_risk,
             "counsel_notes": res.get("counsel_notes", "Feedback applied.")
         }
-    except (RefinementError, ProviderNotConfiguredError, CircuitOpenError):
+    except (RefinementError, ProviderNotConfiguredError, CircuitOpenError, RateLimitExceededError):
         raise
     except Exception as e:
-        if is_rate_limit_exceeded_error(e):
-            raise
         logger.error(f"Refinement failed: {e}")
         raise RefinementError(f"Findings refinement failed: {e}") from e
 
