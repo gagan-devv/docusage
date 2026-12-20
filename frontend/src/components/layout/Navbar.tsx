@@ -352,7 +352,7 @@ export const Navbar: React.FC<NavbarProps> = ({ onOpenUpload }) => {
             </div>
           ) : (
             <Link
-              href="/login"
+              href="/signin"
               className="hidden xl:flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-surface-secondary border border-border hover:bg-surface-tertiary text-xs font-medium text-foreground transition-colors"
             >
               <User className="w-3.5 h-3.5 text-foreground-secondary" />
@@ -480,7 +480,7 @@ export const Navbar: React.FC<NavbarProps> = ({ onOpenUpload }) => {
                 </div>
               ) : (
                 <Link
-                  href="/login"
+                  href="/signin"
                   onClick={() => setIsMobileMenuOpen(false)}
                   className="w-full py-2 px-3 rounded-lg bg-foreground text-canvas font-medium text-xs flex items-center justify-center space-x-2 shadow-xs"
                 >

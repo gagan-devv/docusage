@@ -56,7 +56,7 @@ export default function LogoutPage() {
 
           <div className="pt-2 flex flex-col sm:flex-row items-center gap-3">
             <Link
-              href="/login"
+              href="/signin"
               className="w-full py-2.5 px-4 rounded-xl bg-foreground text-canvas text-xs font-medium transition-opacity hover:opacity-90 flex items-center justify-center space-x-2 shadow-xs min-h-[42px]"
             >
               <LogIn className="w-4 h-4" />

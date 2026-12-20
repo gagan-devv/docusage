@@ -13,7 +13,7 @@ export default function SignupPage() {
       <div className="mb-6">
         <Logo />
       </div>
-      <SignUp path="/signup" routing="path" signInUrl="/login" />
+      <SignUp path="/signup" routing="path" signInUrl="/signin" />
     </div>
   );
 }

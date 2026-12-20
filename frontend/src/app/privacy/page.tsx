@@ -108,7 +108,7 @@ export default function PrivacyPolicyPage() {
 
         <footer className="pt-6 border-t border-border flex items-center justify-between text-xs text-foreground-muted">
           <span>Docusage Contract Compliance Engine</span>
-          <Link href="/login" className="text-foreground hover:underline">
+          <Link href="/signin" className="text-foreground hover:underline">
             Back to Sign In
           </Link>
         </footer>

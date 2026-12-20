@@ -50,7 +50,7 @@ export default function RootLayout({
         />
       </head>
       <body className="bg-canvas text-foreground min-h-screen antialiased flex flex-col font-sans selection:bg-zinc-800 selection:text-white dark:selection:bg-zinc-200 dark:selection:text-zinc-900">
-        <ClerkProvider signInUrl="/login" signUpUrl="/signup">
+        <ClerkProvider signInUrl="/signin" signUpUrl="/signup">
           <AuthTokenBridge />
           <ThemeProvider>{children}</ThemeProvider>
         </ClerkProvider>

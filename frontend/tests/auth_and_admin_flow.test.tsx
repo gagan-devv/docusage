@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
-import LoginPage from "@/app/login/[[...rest]]/page";
+import LoginPage from "@/app/signin/[[...rest]]/page";
 import AdminRolesPage from "@/app/admin/roles/page";
 
 const mockPush = vi.fn();
@@ -70,7 +70,7 @@ describe("Clerk Login & Organization RBAC Administration Flow", () => {
     vi.clearAllMocks();
   });
 
-  it("renders Clerk SignIn component on /login", async () => {
+  it("renders Clerk SignIn component on /signin", async () => {
     render(<LoginPage />);
     expect(screen.getByTestId("clerk-sign-in")).toBeInTheDocument();
   });

@@ -1,7 +1,7 @@
 import { clerkMiddleware, createRouteMatcher } from "@clerk/nextjs/server";
 
 const isPublicRoute = createRouteMatcher([
-  "/login(.*)",
+  "/signin(.*)",
   "/signup(.*)",
   "/invite(.*)",
   "/logout(.*)",
@@ -15,7 +15,11 @@ export default clerkMiddleware(
       await auth.protect();
     }
   },
-  { signInUrl: "/login", signUpUrl: "/signup" },
+  {
+    signInUrl: "/signin",
+    signUpUrl: "/signup",
+    frontendApiProxy: { enabled: true },
+  },
 );
 
 export const config = {

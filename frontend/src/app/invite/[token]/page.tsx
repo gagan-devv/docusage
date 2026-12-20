@@ -101,7 +101,7 @@ export default function AcceptInvitePage() {
                   </p>
                   <div className="flex flex-col sm:flex-row gap-2">
                     <Link
-                      href={`/login?redirect_url=${encodeURIComponent(`/invite/${token}`)}`}
+                      href={`/signin?redirect_url=${encodeURIComponent(`/invite/${token}`)}`}
                       className="flex-1 py-2.5 px-4 rounded-xl bg-foreground text-canvas text-xs font-medium flex items-center justify-center space-x-2"
                     >
                       <LogIn className="w-4 h-4" />
