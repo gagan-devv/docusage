@@ -9,6 +9,11 @@ from sentence_transformers import SentenceTransformer
 
 from src.backend.app.config import settings
 from src.backend.app.services import provider_manager
+from src.backend.app.services.circuit_breaker import (
+    CircuitOpenError,
+    get_circuit_breaker,
+    is_rate_limit_exceeded_error,
+)
 
 logger = logging.getLogger("docusage.embeddings")
 
@@ -121,7 +126,7 @@ def _gemini_embed_query(text: str, model: str, api_key: str) -> List[float]:
         "taskType": "RETRIEVAL_QUERY",
         "outputDimensionality": EMBEDDING_DIMENSION,
     }
-    try:
+    def _call_gemini_query() -> Dict[str, Any]:
         with httpx.Client(timeout=30.0) as client:
             resp = client.post(
                 url,
@@ -129,10 +134,15 @@ def _gemini_embed_query(text: str, model: str, api_key: str) -> List[float]:
                 json=payload,
             )
             resp.raise_for_status()
-            data = resp.json()
-    except EmbeddingError:
+            return resp.json()
+
+    try:
+        data = get_circuit_breaker("embedding").call(_call_gemini_query)
+    except (CircuitOpenError, EmbeddingError):
         raise
     except Exception as exc:
+        if is_rate_limit_exceeded_error(exc):
+            raise
         raise EmbeddingError(f"Gemini embedContent request failed: {exc}") from exc
 
     values = (data.get("embedding") or {}).get("values")
@@ -165,17 +175,22 @@ def _gemini_embed_documents(texts: List[str], model: str, api_key: str) -> List[
                     for t in batch
                 ]
             }
-            try:
+            def _call_gemini_batch() -> Dict[str, Any]:
                 resp = client.post(
                     url,
                     headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
                     json=payload,
                 )
                 resp.raise_for_status()
-                data = resp.json()
-            except EmbeddingError:
+                return resp.json()
+
+            try:
+                data = get_circuit_breaker("embedding").call(_call_gemini_batch)
+            except (CircuitOpenError, EmbeddingError):
                 raise
             except Exception as exc:
+                if is_rate_limit_exceeded_error(exc):
+                    raise
                 raise EmbeddingError(f"Gemini batchEmbedContents request failed: {exc}") from exc
 
             raw_embeddings = data.get("embeddings")
@@ -205,12 +220,17 @@ def _local_embed_texts(
 ) -> List[List[float]]:
     if not texts:
         return []
-    try:
+    def _encode_local() -> Any:
         model = local_model_fn() if local_model_fn is not None else get_local_embedding_model(model_name)
-        encoded = model.encode(texts)
-    except EmbeddingError:
+        return model.encode(texts)
+
+    try:
+        encoded = get_circuit_breaker("embedding").call(_encode_local)
+    except (CircuitOpenError, EmbeddingError):
         raise
     except Exception as exc:
+        if is_rate_limit_exceeded_error(exc):
+            raise
         raise EmbeddingError(f"Local embedding generation failed: {exc}") from exc
 
     raw_list = encoded.tolist() if hasattr(encoded, "tolist") else list(encoded)

@@ -7,6 +7,7 @@ from pgvector.psycopg2 import register_vector
 from psycopg2 import pool
 
 from src.backend.app.config import settings
+from src.backend.app.services.circuit_breaker import get_circuit_breaker
 
 logger = logging.getLogger(__name__)
 
@@ -49,33 +50,42 @@ def init_db_pool() -> psycopg2.pool.ThreadedConnectionPool:
 
 def get_db_connection():
     """Check out a pooled connection, discard stale ones, and register pgvector."""
-    pool_inst = get_connection_pool()
-    last_exc: Optional[Exception] = None
-    for _ in range(3):
-        conn = pool_inst.getconn()
-        closed_val = getattr(conn, "closed", 0)
-        if isinstance(closed_val, int) and closed_val != 0:
+
+    def _checkout():
+        pool_inst = get_connection_pool()
+        last_exc: Optional[Exception] = None
+        for _ in range(3):
+            conn = pool_inst.getconn()
+            closed_val = getattr(conn, "closed", 0)
+            if isinstance(closed_val, int) and closed_val != 0:
+                try:
+                    pool_inst.putconn(conn, close=True)
+                except Exception:
+                    pass
+                continue
             try:
-                pool_inst.putconn(conn, close=True)
-            except Exception:
-                pass
-            continue
-        try:
-            register_vector(conn)
-            return conn
-        except (ValueError, psycopg2.ProgrammingError) as exc:
-            logger.debug("pgvector registration skipped (extension may not exist yet): %s", exc)
-            return conn
-        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
-            last_exc = exc
-            logger.warning("Discarding stale pooled DB connection: %s", exc)
-            try:
-                pool_inst.putconn(conn, close=True)
-            except Exception:
-                pass
-    raise DatabaseUnavailableError(
-        f"Failed to acquire a live database connection: {last_exc}"
-    )
+                register_vector(conn)
+                return conn
+            except (ValueError, psycopg2.ProgrammingError) as exc:
+                logger.debug("pgvector registration skipped (extension may not exist yet): %s", exc)
+                return conn
+            except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+                last_exc = exc
+                logger.warning("Discarding stale pooled DB connection: %s", exc)
+                try:
+                    pool_inst.putconn(conn, close=True)
+                except Exception:
+                    pass
+        raise DatabaseUnavailableError(
+            f"Failed to acquire a live database connection: {last_exc}"
+        )
+
+    return get_circuit_breaker("database").call(_checkout)
+
+
+def execute_db_operation(fn, *args, **kwargs):
+    """Execute a database operation through the 'database' circuit breaker."""
+    return get_circuit_breaker("database").call(fn, *args, **kwargs)
 
 
 def release_db_connection(conn) -> None:

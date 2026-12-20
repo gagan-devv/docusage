@@ -8,6 +8,7 @@ import pytest
 os.environ.setdefault("DOCUSAGE_ENV", "test")
 
 from src.backend.app.config import settings
+from src.backend.app.services.circuit_breaker import reset_all_circuit_breakers
 from tests.fakes import (
     FakeAsyncResult,
     FakeDBPool,
@@ -34,6 +35,14 @@ def _offline_test_settings():
         settings.enable_jev_grader = orig_jev
     if orig_mlflow is not None and hasattr(settings, "mlflow_enabled"):
         settings.mlflow_enabled = orig_mlflow
+
+
+@pytest.fixture(autouse=True)
+def _reset_circuit_breakers():
+    """Ensure each test starts and ends with clean CLOSED circuit breakers."""
+    reset_all_circuit_breakers()
+    yield
+    reset_all_circuit_breakers()
 
 
 @pytest.fixture

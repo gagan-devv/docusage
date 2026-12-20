@@ -50,6 +50,21 @@ class Settings(BaseSettings):
     r2_secret_access_key: SecretStr = Field(default=SecretStr(""), validation_alias="R2_SECRET_ACCESS_KEY")
     r2_bucket_name: str = Field(default="docusage-contracts", validation_alias="R2_BUCKET_NAME")
     r2_endpoint_url: str = Field(default="", validation_alias="R2_ENDPOINT_URL")
+    circuit_breaker_failure_threshold: int = Field(
+        default=5, validation_alias="CIRCUIT_BREAKER_FAILURE_THRESHOLD"
+    )
+    circuit_breaker_cooldown_seconds: float = Field(
+        default=30.0, validation_alias="CIRCUIT_BREAKER_COOLDOWN_SECONDS"
+    )
+    circuit_breaker_max_retries: int = Field(
+        default=2, validation_alias="CIRCUIT_BREAKER_MAX_RETRIES"
+    )
+    circuit_breaker_base_backoff_seconds: float = Field(
+        default=0.5, validation_alias="CIRCUIT_BREAKER_BASE_BACKOFF_SECONDS"
+    )
+    circuit_breaker_max_backoff_seconds: float = Field(
+        default=8.0, validation_alias="CIRCUIT_BREAKER_MAX_BACKOFF_SECONDS"
+    )
 
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),

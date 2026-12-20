@@ -9,6 +9,7 @@ from langgraph.graph import END, START, StateGraph
 
 from src.backend.agents.checkpointer import CheckpointStoreError
 from src.backend.app.config import settings
+from src.backend.app.services.circuit_breaker import CircuitOpenError
 from src.backend.app.services.crag import (
     CRAGFinding,
     execute_crag_audit_pipeline,
@@ -196,12 +197,31 @@ def persist_thread_state(
 async def retriever_node(state: ContractAnalysisState) -> Dict[str, Any]:
     """Agent Node: Retrieves candidate chunks relevant to each policy rule."""
     contract_id = state["contract_id"]
-    rules = state.get("rules") or fetch_policy_rules(state["policy_id"], org_id=state.get("org_id"))
-    # Validate contract exists early so ContractNotFoundError surfaces cleanly
-    fetch_contract_metadata(contract_id)
-
+    rules = state.get("rules") or []
     retrieved_texts: Dict[str, List[str]] = {}
     candidate_chunks: Dict[str, List[Dict[str, Any]]] = {}
+
+    try:
+        if not rules:
+            rules = fetch_policy_rules(state["policy_id"], org_id=state.get("org_id"))
+        # Validate contract exists early so ContractNotFoundError surfaces cleanly
+        fetch_contract_metadata(contract_id)
+    except CircuitOpenError as exc:
+        err_msg = str(exc)
+        logger.error("Circuit open during retriever setup: %s", err_msg)
+        return {
+            "rules": rules,
+            "retrieved_clauses": retrieved_texts,
+            "candidate_chunks": candidate_chunks,
+            "risk_score": None,
+            "compliance_score": None,
+            "status": "FAILED",
+            "error": err_msg,
+            "failure_reason": err_msg,
+            "error_code": "CIRCUIT_OPEN",
+            "awaiting_human_decision": False,
+            "errors": [*state.get("errors", []), err_msg],
+        }
 
     if settings.enable_multi_vector and contract_id:
         # Multi-vector retrieval runs inside execute_crag_audit_pipeline; skip duplicate single-vector pass.
@@ -217,6 +237,22 @@ async def retriever_node(state: ContractAnalysisState) -> Dict[str, Any]:
         query = rule.get("query", r_name)
         try:
             chunks = retrieve_relevant_chunks_with_metadata(query, contract_id, top_k=3)
+        except CircuitOpenError as exc:
+            err_msg = str(exc)
+            logger.error("Circuit open during retrieval for rule '%s': %s", r_name, err_msg)
+            return {
+                "rules": rules,
+                "retrieved_clauses": retrieved_texts,
+                "candidate_chunks": candidate_chunks,
+                "risk_score": None,
+                "compliance_score": None,
+                "status": "FAILED",
+                "error": err_msg,
+                "failure_reason": err_msg,
+                "error_code": "CIRCUIT_OPEN",
+                "awaiting_human_decision": False,
+                "errors": [*state.get("errors", []), err_msg],
+            }
         except Exception as exc:
             err_msg = f"Retrieval failed for rule '{r_name}': {exc}"
             logger.error(err_msg)
@@ -311,7 +347,26 @@ async def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
 
     rules = state.get("rules", [])
     candidate_chunks = state.get("candidate_chunks", {})
-    contract_meta = fetch_contract_metadata(state["contract_id"])
+    try:
+        contract_meta = fetch_contract_metadata(state["contract_id"])
+    except CircuitOpenError as exc:
+        err_msg = str(exc)
+        logger.error("Circuit open during auditor setup: %s", err_msg)
+        return {
+            "crag_findings": [],
+            "citations": [],
+            "deviations": [],
+            "risk_score": None,
+            "compliance_score": None,
+            "status": "FAILED",
+            "error": err_msg,
+            "failure_reason": err_msg,
+            "error_code": "CIRCUIT_OPEN",
+            "awaiting_human_decision": False,
+            "errors": [*state.get("errors", []), err_msg],
+            "human_action": None,
+            "human_feedback": None,
+        }
     counsel_notes = state.get("counsel_notes")
     org_id = state.get("org_id")
 
@@ -349,6 +404,21 @@ async def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
             except ProviderNotConfiguredError as exc:
                 logger.warning("Refinement blocked due to unconfigured provider: %s", exc)
                 return _provider_not_configured_state(state, reset_human=True)
+            except CircuitOpenError as exc:
+                err_msg = str(exc)
+                logger.error("Circuit open during refinement: %s", err_msg)
+                return {
+                    "risk_score": None,
+                    "compliance_score": None,
+                    "status": "FAILED",
+                    "error": err_msg,
+                    "failure_reason": err_msg,
+                    "error_code": "CIRCUIT_OPEN",
+                    "awaiting_human_decision": False,
+                    "errors": [*state.get("errors", []), err_msg],
+                    "human_action": None,
+                    "human_feedback": None,
+                }
             except Exception as exc:
                 err_msg = f"Refinement failed: {exc}"
                 logger.error(err_msg)
@@ -372,6 +442,22 @@ async def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
         except ProviderNotConfiguredError as exc:
             logger.warning("CRAG audit blocked due to unconfigured provider: %s", exc)
             return _provider_not_configured_state(state)
+        except CircuitOpenError as exc:
+            err_msg = str(exc)
+            logger.error("Circuit open during CRAG audit pipeline: %s", err_msg)
+            return {
+                "crag_findings": [],
+                "citations": [],
+                "deviations": [],
+                "risk_score": None,
+                "compliance_score": None,
+                "status": "FAILED",
+                "error": err_msg,
+                "failure_reason": err_msg,
+                "error_code": "CIRCUIT_OPEN",
+                "awaiting_human_decision": False,
+                "errors": [*state.get("errors", []), err_msg],
+            }
         except Exception as exc:
             err_msg = f"CRAG audit pipeline failed: {exc}"
             logger.error(err_msg)

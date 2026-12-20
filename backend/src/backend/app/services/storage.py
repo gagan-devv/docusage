@@ -12,6 +12,11 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from src.backend.app.config import settings
+from src.backend.app.services.circuit_breaker import (
+    CircuitOpenError,
+    get_circuit_breaker,
+    is_rate_limit_exceeded_error,
+)
 from src.backend.app.utils.db import get_db_connection, release_db_connection
 
 logger = logging.getLogger("docusage.storage")
@@ -134,10 +139,17 @@ def check_r2_health() -> bool:
     if not is_r2_configured():
         return False
     try:
-        client = get_r2_client()
-        client.head_bucket(Bucket=settings.r2_bucket_name)
-        return True
+        def _head() -> bool:
+            client = get_r2_client()
+            client.head_bucket(Bucket=settings.r2_bucket_name)
+            return True
+
+        return get_circuit_breaker("storage").call(_head)
+    except CircuitOpenError:
+        return False
     except Exception as exc:
+        if is_rate_limit_exceeded_error(exc):
+            raise
         logger.warning("Cloudflare R2 health check failed: %s", exc)
         return False
 
@@ -156,19 +168,26 @@ def store_contract_file(
 
     if is_r2_configured():
         try:
-            client = get_r2_client()
-            client.upload_file(
-                temp_file_path,
-                settings.r2_bucket_name,
-                object_key,
-                ExtraArgs={"ContentType": resolved_content_type},
-            )
+            def _upload() -> None:
+                client = get_r2_client()
+                client.upload_file(
+                    temp_file_path,
+                    settings.r2_bucket_name,
+                    object_key,
+                    ExtraArgs={"ContentType": resolved_content_type},
+                )
+
+            get_circuit_breaker("storage").call(_upload)
             return StorageResult(
                 file_path=f"{R2_SCHEME}{object_key}",
                 backend="r2",
                 fallback_used=False,
             )
+        except CircuitOpenError:
+            raise
         except Exception as exc:
+            if is_rate_limit_exceeded_error(exc):
+                raise
             logger.warning("R2 upload failed for %s (%s): %s", contract_id, object_key, exc)
             if not settings.r2_fallback_enabled:
                 raise StorageError(f"R2 upload failed and fallback is disabled: {exc}") from exc
@@ -199,10 +218,18 @@ def materialize_contract_for_reading(file_path: str) -> Iterator[str]:
         tmp_path = tmp.name
         tmp.close()
         try:
-            client = get_r2_client()
-            client.download_file(settings.r2_bucket_name, key, tmp_path)
+            def _download() -> None:
+                client = get_r2_client()
+                client.download_file(settings.r2_bucket_name, key, tmp_path)
+
+            get_circuit_breaker("storage").call(_download)
+        except CircuitOpenError:
+            Path(tmp_path).unlink(missing_ok=True)
+            raise
         except Exception as exc:
             Path(tmp_path).unlink(missing_ok=True)
+            if is_rate_limit_exceeded_error(exc):
+                raise
             if _is_not_found_client_error(exc):
                 raise StorageNotFoundError(f"Contract object not found in R2: {file_path}") from exc
             raise StorageTransientError(f"Failed to download contract from R2: {exc}") from exc
@@ -222,9 +249,16 @@ def open_contract_stream(file_path: str) -> tuple[Iterator[bytes], Optional[int]
     if is_r2_uri(file_path):
         key = r2_key_from_uri(file_path)
         try:
-            client = get_r2_client()
-            response = client.get_object(Bucket=settings.r2_bucket_name, Key=key)
+            def _get_obj() -> Any:
+                client = get_r2_client()
+                return client.get_object(Bucket=settings.r2_bucket_name, Key=key)
+
+            response = get_circuit_breaker("storage").call(_get_obj)
+        except CircuitOpenError:
+            raise
         except Exception as exc:
+            if is_rate_limit_exceeded_error(exc):
+                raise
             if _is_not_found_client_error(exc):
                 raise StorageNotFoundError(f"Contract object not found in R2: {file_path}") from exc
             raise StorageTransientError(f"Failed to stream contract from R2: {exc}") from exc
@@ -268,9 +302,17 @@ def delete_stored_contract(file_path: Optional[str]) -> None:
     if is_r2_uri(file_path):
         try:
             key = r2_key_from_uri(file_path)
-            client = get_r2_client()
-            client.delete_object(Bucket=settings.r2_bucket_name, Key=key)
+
+            def _delete() -> None:
+                client = get_r2_client()
+                client.delete_object(Bucket=settings.r2_bucket_name, Key=key)
+
+            get_circuit_breaker("storage").call(_delete)
+        except CircuitOpenError:
+            raise
         except Exception as exc:
+            if is_rate_limit_exceeded_error(exc):
+                raise
             logger.warning("Failed to delete R2 object %s: %s", file_path, exc)
         return
 
