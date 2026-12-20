@@ -221,7 +221,7 @@ async def get_active_setting(org_id: Optional[str] = None) -> Dict[str, Any]:
             )
         else:
             cursor.execute(
-                "SELECT id, provider, selected_llm, selected_embedding, encrypted_api_key, ollama_base_url, is_active, updated_at FROM user_settings WHERE is_active = TRUE LIMIT 1"
+                "SELECT id, provider, selected_llm, selected_embedding, encrypted_api_key, ollama_base_url, is_active, updated_at FROM user_settings WHERE org_id IS NULL AND is_active = TRUE LIMIT 1"
             )
         row = cursor.fetchone()
         cursor.close()

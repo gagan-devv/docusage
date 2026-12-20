@@ -259,6 +259,7 @@ class FakeLLMClient:
         model: Optional[str] = None,
         max_tokens: int = 1500,
         temperature: float = 0.1,
+        org_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         self.calls.append(
             {
@@ -267,6 +268,7 @@ class FakeLLMClient:
                 "model": model,
                 "max_tokens": max_tokens,
                 "temperature": temperature,
+                "org_id": org_id,
             }
         )
         combined = f"{system_prompt}\n{user_prompt}"
