@@ -25,8 +25,7 @@ from src.backend.app.services.rate_limiter import (
 from src.backend.app.services.rbac import CurrentUser
 
 
-class CircuitOpenError(RuntimeError):
-    """Simulated Package F circuit breaker error."""
+from src.backend.app.services.circuit_breaker import CircuitOpenError
 
 
 class RetryExhaustedError(RuntimeError):
@@ -142,7 +141,7 @@ async def test_concurrency_slot_released_on_circuit_open_error(monkeypatch):
 
     with pytest.raises(CircuitOpenError):
         async with limiter.audit_slot(funding_mode="platform", workspace_id="ws-f", user_id="u-f"):
-            raise CircuitOpenError("circuit open")
+            raise CircuitOpenError("llm", 30.0)
 
     # Slot must have been released in finally even though CircuitOpenError was raised
     async with limiter.audit_slot(funding_mode="platform", workspace_id="ws-f", user_id="u-f"):
@@ -257,7 +256,7 @@ async def test_llm_does_not_swallow_circuit_open_error():
             service,
             "_invoke_http_provider",
             new_callable=AsyncMock,
-            side_effect=CircuitOpenError("breaker open"),
+            side_effect=CircuitOpenError("llm", 30.0),
         ),
     ):
         with pytest.raises(CircuitOpenError):
@@ -297,7 +296,7 @@ async def test_analyzer_rate_limit_fails_with_canonical_shape(monkeypatch):
     engine = ContractAnalysisEngine(checkpointer=MemorySaver())
     monkeypatch.setattr(
         "src.backend.agents.analyzer.get_active_setting",
-        AsyncMock(return_value={"provider": "openai", "has_api_key": False}),
+        AsyncMock(return_value={"provider": "openai", "has_api_key": False, "funding_mode": "platform", "is_configured": True}),
     )
     monkeypatch.setattr(
         "src.backend.agents.analyzer.fetch_policy_rules",
@@ -468,6 +467,8 @@ async def test_graph_audit_forwards_user_id_for_per_user_rpm(monkeypatch):
         "provider": "openai",
         "selected_llm": "gpt-4o",
         "has_api_key": False,
+        "funding_mode": "platform",
+        "is_configured": True,
     }
     monkeypatch.setattr("src.backend.agents.analyzer.get_active_setting", AsyncMock(return_value=platform_setting))
     monkeypatch.setattr("src.backend.app.services.llm.get_active_setting", AsyncMock(return_value=platform_setting))

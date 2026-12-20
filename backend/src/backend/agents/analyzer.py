@@ -397,8 +397,11 @@ async def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
         provider_id = str(active_setting.get("provider") or "local").strip().lower()
         missing_creds = bool(active_setting.get("missing_credentials"))
         is_configured = active_setting.get("is_configured")
+        is_platform_funded = active_setting.get("funding_mode") == FundingMode.PLATFORM.value
         if missing_creds or is_configured is False or (
-            provider_id in ("openai", "anthropic", "gemini") and not active_setting.get("has_api_key")
+            provider_id in ("openai", "anthropic", "gemini")
+            and not active_setting.get("has_api_key")
+            and not (is_platform_funded and is_configured is True)
         ):
             logger.warning("Audit blocked: provider '%s' is not configured (org_id=%s)", provider_id, org_id)
             return _provider_not_configured_state(state, reset_human=True)

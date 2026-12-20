@@ -601,12 +601,16 @@ async def execute_crag_audit_pipeline(
 
             if settings.enable_multi_vector and contract_id:
                 from src.backend.app.services.multi_vector_retriever import multi_vector_retriever
+                retrieve_kwargs: Dict[str, Any] = {}
+                if org_id is not None:
+                    retrieve_kwargs["org_id"] = org_id
+                if user_id is not None:
+                    retrieve_kwargs["user_id"] = user_id
                 raw_chunks_dicts = await multi_vector_retriever.retrieve_clauses(
                     query=r_query,
                     contract_id=contract_id,
                     top_k=5,
-                    org_id=org_id,
-                    user_id=user_id,
+                    **retrieve_kwargs,
                 )
                 raw_chunks = [
                     {
@@ -620,19 +624,24 @@ async def execute_crag_audit_pipeline(
                 raw_chunks = candidate_chunks_by_rule.get(r_name, [])
             
             # Step 1: Retrieval Quality Grading
-            eval_res = await grade_retrieval_quality(rule, raw_chunks, org_id=org_id, user_id=user_id)
+            grade_kwargs: Dict[str, Any] = {"org_id": org_id}
+            if user_id is not None:
+                grade_kwargs["user_id"] = user_id
+            eval_res = await grade_retrieval_quality(rule, raw_chunks, **grade_kwargs)
             
             # Step 2: Knowledge Strip-and-Recompose
             filtered_chunks = filter_and_recompose_chunks(raw_chunks, eval_res)
             
             # Step 3: Grounded Audit with Citations
+            audit_kwargs: Dict[str, Any] = {"org_id": org_id}
+            if user_id is not None:
+                audit_kwargs["user_id"] = user_id
             finding = await audit_covenant_crag(
                 rule=rule,
                 chunks=filtered_chunks,
                 eval_result=eval_res,
                 contract_metadata=contract_metadata,
-                org_id=org_id,
-                user_id=user_id,
+                **audit_kwargs,
             )
             return finding
 

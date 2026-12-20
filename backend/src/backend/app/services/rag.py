@@ -163,8 +163,11 @@ def retrieve_relevant_chunks_with_metadata(
 
         resolved_org_id = org_id or _resolve_contract_org_id(cursor, valid_uuid)
         active_model = get_active_embedding_model(org_id=resolved_org_id)
+        embed_kwargs: Dict[str, Any] = {"org_id": resolved_org_id, "local_model_fn": get_embedding_model}
+        if user_id is not None:
+            embed_kwargs["user_id"] = user_id
         query_embedding = np.asarray(
-            embed_query(query, org_id=resolved_org_id, local_model_fn=get_embedding_model, user_id=user_id),
+            embed_query(query, **embed_kwargs),
             dtype=np.float32,
         )
 
