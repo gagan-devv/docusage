@@ -28,10 +28,11 @@ export const PolicyInspector: React.FC<PolicyInspectorProps> = ({
 
   const rawRiskScore = graphState?.risk_score ?? null;
   const rawComplianceScore = graphState?.compliance_score ?? null;
+  const deviations = graphState?.deviations ?? [];
   const hasValidMetrics =
     !isFailed &&
     rawRiskScore !== null &&
-    (findings.length > 0 || status === "AUTO_COMPLETED" || rawRiskScore > 0);
+    (findings.length > 0 || deviations.length > 0 || status === "AUTO_COMPLETED");
 
   const riskInfo = hasValidMetrics && rawRiskScore !== null ? formatRiskScore(rawRiskScore) : null;
   const complianceRate =
