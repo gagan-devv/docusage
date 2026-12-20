@@ -64,6 +64,7 @@ def test_init_pool_fails_closed_without_localhost_fallback(monkeypatch):
 def test_pgvector_register_vector_called_on_checkout(monkeypatch):
     """Checking out a connection must register the pgvector adapter on that connection."""
     fake_conn = MagicMock()
+    fake_conn.closed = 0
     fake_pool = MagicMock()
     fake_pool.getconn.return_value = fake_conn
 
@@ -75,6 +76,30 @@ def test_pgvector_register_vector_called_on_checkout(monkeypatch):
 
     assert conn is fake_conn
     mock_register.assert_called_once_with(fake_conn)
+
+
+def test_get_db_connection_discards_stale_ssl_connection_and_retries(monkeypatch):
+    """Stale pooled connections raising OperationalError on checkout must be closed and replaced."""
+    stale_conn = MagicMock()
+    stale_conn.closed = 0
+    fresh_conn = MagicMock()
+    fresh_conn.closed = 0
+
+    fake_pool = MagicMock()
+    fake_pool.getconn.side_effect = [stale_conn, fresh_conn]
+    monkeypatch.setattr(db_module, "connection_pool", fake_pool)
+
+    def fake_register(conn):
+        if conn is stale_conn:
+            raise psycopg2.OperationalError("SSL connection has been closed unexpectedly")
+
+    monkeypatch.setattr(db_module, "register_vector", fake_register)
+
+    conn = db_module.get_db_connection()
+
+    assert conn is fresh_conn
+    fake_pool.putconn.assert_called_once_with(stale_conn, close=True)
+    assert fake_pool.getconn.call_count == 2
 
 
 def test_health_ready_returns_503_when_db_or_redis_down(monkeypatch):
