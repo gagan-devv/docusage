@@ -28,6 +28,7 @@ from src.backend.agents.analyzer import (
     ThreadNotFoundError,
 )
 from src.backend.agents.checkpointer import CheckpointStoreError
+from src.backend.app.services.circuit_breaker import CircuitOpenError
 from src.backend.app.services.rate_limiter import RateLimitExceededError
 import asyncio
 import re
@@ -109,6 +110,8 @@ def _lookup_thread_record(thread_id: str) -> Optional[dict]:
         if row:
             return {"contract_id": str(row[0]), "org_id": str(row[1]), "status": row[2]}
         return None
+    except (CircuitOpenError, HTTPException):
+        raise
     except Exception as exc:
         raise CheckpointStoreError(f"Thread metadata store unavailable: {exc}") from exc
     finally:
@@ -131,6 +134,8 @@ def _lock_and_fetch_thread_for_review(thread_id: str) -> Optional[dict]:
         if row:
             return {"contract_id": str(row[0]), "org_id": str(row[1]), "status": row[2]}
         return None
+    except (CircuitOpenError, HTTPException):
+        raise
     except Exception as exc:
         if conn is not None:
             try:
@@ -179,6 +184,8 @@ async def _enqueue_or_run_ingestion(contract_id: str, file_path: str) -> tuple[O
                 ingestion_error=None,
             )
             return None, ingestion_status
+        except (CircuitOpenError, HTTPException):
+            raise
         except Exception as exc:
             err_msg = str(exc).strip() or type(exc).__name__
             try:

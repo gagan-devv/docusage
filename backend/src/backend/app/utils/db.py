@@ -29,7 +29,7 @@ def get_connection_pool() -> psycopg2.pool.ThreadedConnectionPool:
                 try:
                     connection_pool = psycopg2.pool.ThreadedConnectionPool(
                         minconn=1,
-                        maxconn=10,
+                        maxconn=20,
                         host=settings.db_host,
                         port=settings.db_port,
                         dbname=settings.db_name,

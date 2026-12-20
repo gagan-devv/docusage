@@ -12,6 +12,7 @@ from src.backend.app.services.auth import (
     resolve_or_provision_clerk_user,
     save_user_profile,
 )
+from src.backend.app.services.circuit_breaker import CircuitOpenError
 from src.backend.app.services.rbac import CurrentUser, check_contract_access
 from src.backend.app.utils.jwt import ClerkTokenError, verify_clerk_token
 from src.backend.app.utils.logging import logger
@@ -69,6 +70,8 @@ async def get_current_user(
             )
         except PermissionError as pe:
             raise HTTPException(status_code=403, detail=str(pe))
+        except (CircuitOpenError, HTTPException):
+            raise
         except Exception:
             logger.exception("Unhandled error resolving QA bypass user")
             raise HTTPException(status_code=500, detail="Internal server error")
@@ -93,6 +96,8 @@ async def get_current_user(
         )
     except PermissionError as pe:
         raise HTTPException(status_code=403, detail=str(pe))
+    except (CircuitOpenError, HTTPException):
+        raise
     except Exception:
         logger.exception("Unhandled error resolving Clerk user")
         raise HTTPException(status_code=500, detail="Internal server error")
@@ -145,6 +150,8 @@ async def get_profile(user: CurrentUser = Depends(get_current_user)):
         return {"profile": profile}
     except (LookupError, ValueError) as ve:
         raise HTTPException(status_code=404, detail=str(ve))
+    except (CircuitOpenError, HTTPException):
+        raise
     except Exception:
         logger.exception("Unhandled error in /profile GET")
         raise HTTPException(status_code=500, detail="Internal server error")
@@ -160,6 +167,8 @@ async def update_profile(payload: ProfileUpdateRequest, user: CurrentUser = Depe
         raise HTTPException(status_code=404, detail=str(le))
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
+    except (CircuitOpenError, HTTPException):
+        raise
     except Exception:
         logger.exception("Unhandled error in /profile PUT")
         raise HTTPException(status_code=500, detail="Internal server error")
@@ -174,6 +183,8 @@ async def clerk_webhook(request: Request):
         raise HTTPException(status_code=401, detail=str(pe))
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
+    except (CircuitOpenError, HTTPException):
+        raise
     except Exception:
         logger.exception("Unhandled error in /auth/webhooks/clerk")
         raise HTTPException(status_code=500, detail="Internal server error")

@@ -11,6 +11,7 @@ from src.backend.app.services.provider_manager import (
     is_safe_ollama_url,
 )
 from src.backend.app.routes.auth import get_current_user, require_admin
+from src.backend.app.services.circuit_breaker import CircuitOpenError
 from src.backend.app.services.rbac import CurrentUser
 
 router = APIRouter()
@@ -58,6 +59,8 @@ async def update_settings(payload: ProviderSettingRequest, admin: CurrentUser = 
         return updated
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except (CircuitOpenError, HTTPException):
+        raise
     except Exception:
         logger.exception("Failed to save provider settings")
         raise HTTPException(status_code=500, detail="Failed to save provider settings")

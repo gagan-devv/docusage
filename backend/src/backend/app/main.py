@@ -1,3 +1,4 @@
+import math
 import os
 from contextlib import asynccontextmanager
 import redis
@@ -20,6 +21,7 @@ from src.backend.app.config import settings
 from src.backend.app.routes.contracts import router as contracts_router
 from src.backend.app.routes.metrics import router as metrics_router
 from src.backend.app.routes.policies import router as policies_router
+from src.backend.app.services.circuit_breaker import CircuitOpenError
 from src.backend.app.utils.db import close_db_pool, get_db_connection, init_db_pool, release_db_connection
 from src.backend.app.utils.logging import logger
 from src.backend.app.utils.metrics import http_requests_total
@@ -78,6 +80,21 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan
 )
+
+
+@app.exception_handler(CircuitOpenError)
+async def circuit_open_error_handler(_request: Request, exc: CircuitOpenError):
+    retry_after = max(1, math.ceil(exc.retry_after_seconds))
+    return JSONResponse(
+        status_code=503,
+        content={
+            "detail": str(exc),
+            "error_code": exc.error_code,
+            "dependency": exc.dependency,
+            "retry_after_seconds": exc.retry_after_seconds,
+        },
+        headers={"Retry-After": str(retry_after)},
+    )
 
 
 @app.exception_handler(CheckpointStoreError)

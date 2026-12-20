@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from src.backend.app.routes.auth import get_accessible_contract_id, get_current_user, require_admin
+from src.backend.app.services.circuit_breaker import CircuitOpenError
 from src.backend.app.services.rbac import (
     CurrentUser,
     grant_contract_access,
@@ -61,6 +62,8 @@ async def edit_role_priority(role_id: int, payload: RoleUpdateRequest, admin: Cu
         return updated
     except ValueError as ve:
         raise _http_exception_for_value_error(ve)
+    except (CircuitOpenError, HTTPException):
+        raise
     except Exception:
         logger.exception("Failed to update organization role %s", role_id)
         raise HTTPException(status_code=500, detail="Internal server error")
@@ -84,6 +87,8 @@ async def edit_member(user_id: str, payload: MemberUpdateRequest, admin: Current
         return updated
     except ValueError as ve:
         raise _http_exception_for_value_error(ve)
+    except (CircuitOpenError, HTTPException):
+        raise
     except Exception:
         logger.exception("Failed to update member %s", user_id)
         raise HTTPException(status_code=500, detail="Internal server error")
@@ -114,6 +119,8 @@ async def create_contract_grant(
         raise _http_exception_for_value_error(ve)
     except PermissionError as pe:
         raise HTTPException(status_code=403, detail=str(pe))
+    except (CircuitOpenError, HTTPException):
+        raise
     except Exception:
         logger.exception("Failed to create contract grant for contract %s", contract_id)
         raise HTTPException(status_code=500, detail="Internal server error")
@@ -132,7 +139,7 @@ async def delete_contract_grant(
         if not deleted:
             raise HTTPException(status_code=404, detail="Access grant not found")
         return {"message": "Access grant revoked successfully"}
-    except HTTPException:
+    except (CircuitOpenError, HTTPException):
         raise
     except ValueError as ve:
         raise _http_exception_for_value_error(ve)
