@@ -148,6 +148,7 @@ def retrieve_relevant_chunks_with_metadata(
     contract_id: Any,
     top_k: int = 3,
     org_id: Optional[str] = None,
+    user_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Hybrid Retrieval: Combines pgvector dense cosine similarity with sparse BM25 keyword matching via RRF."""
     if contract_id is None or not str(contract_id).strip():
@@ -163,7 +164,7 @@ def retrieve_relevant_chunks_with_metadata(
         resolved_org_id = org_id or _resolve_contract_org_id(cursor, valid_uuid)
         active_model = get_active_embedding_model(org_id=resolved_org_id)
         query_embedding = np.asarray(
-            embed_query(query, org_id=resolved_org_id, local_model_fn=get_embedding_model),
+            embed_query(query, org_id=resolved_org_id, local_model_fn=get_embedding_model, user_id=user_id),
             dtype=np.float32,
         )
 

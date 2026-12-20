@@ -243,7 +243,13 @@ async def retriever_node(state: ContractAnalysisState) -> Dict[str, Any]:
         r_name = rule.get("name", "rule")
         query = rule.get("query", r_name)
         try:
-            chunks = retrieve_relevant_chunks_with_metadata(query, contract_id, top_k=3)
+            chunks = retrieve_relevant_chunks_with_metadata(
+                query,
+                contract_id,
+                top_k=3,
+                org_id=state.get("org_id"),
+                user_id=state.get("initiated_by_user_id"),
+            )
         except CircuitOpenError as exc:
             err_msg = str(exc)
             logger.error("Circuit open during retrieval for rule '%s': %s", r_name, err_msg)
@@ -380,6 +386,7 @@ async def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
         }
     counsel_notes = state.get("counsel_notes")
     org_id = state.get("org_id")
+    user_id = state.get("initiated_by_user_id")
 
     try:
         active_setting = await get_active_setting(org_id=org_id)
@@ -408,6 +415,7 @@ async def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
                     findings,
                     contract_meta.get("name", "document"),
                     org_id=org_id,
+                    user_id=user_id,
                 )
                 findings = refine_res.get("findings", findings)
                 risk_score = refine_res.get("risk_score", risk_score)
@@ -452,7 +460,7 @@ async def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
     else:
         try:
             findings = await execute_crag_audit_pipeline(
-                rules, candidate_chunks, contract_meta, org_id=org_id
+                rules, candidate_chunks, contract_meta, org_id=org_id, user_id=user_id
             )
         except ProviderNotConfiguredError as exc:
             logger.warning("CRAG audit blocked due to unconfigured provider: %s", exc)
@@ -846,7 +854,26 @@ class ContractAnalysisEngine:
             config,
             {"human_action": action, "human_feedback": feedback},
         )
-        await self.graph.ainvoke(None, config)
+        snap_values = snapshot.values or {}
+        org_id = snap_values.get("org_id")
+        user_id = snap_values.get("initiated_by_user_id")
+        active_setting: Dict[str, Any] = {"provider": "local", "has_api_key": False}
+        try:
+            loaded = await get_active_setting(org_id=org_id)
+            if isinstance(loaded, dict):
+                active_setting = loaded
+        except Exception as exc:
+            logger.debug("Failed to load active setting in asubmit_human_decision: %s", exc)
+        provider = str(active_setting.get("provider") or "local").strip().lower()
+        funding_mode = snap_values.get("funding_mode") or resolve_funding_mode(active_setting).value
+
+        async with rate_limiter.audit_slot(
+            funding_mode=funding_mode,
+            workspace_id=org_id,
+            user_id=user_id,
+            provider=provider,
+        ):
+            await self.graph.ainvoke(None, config)
         final_snapshot = await self.graph.aget_state(config)
         resp = self._format_response(thread_id, final_snapshot)
         values = final_snapshot.values

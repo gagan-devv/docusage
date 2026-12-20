@@ -397,3 +397,111 @@ def test_settings_and_contracts_routes_expose_funding_mode_and_429(monkeypatch):
         assert body["state"]["compliance_score"] is None
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_byok_audit_with_max_concurrent_1_no_double_counting(monkeypatch):
+    """BYOK audit with byok_max_concurrent_per_provider=1 must succeed without double-counting audit_slot + provider_slot."""
+    from langgraph.checkpoint.memory import MemorySaver
+    from src.backend.app.services import crag as crag_mod
+
+    monkeypatch.setattr(settings, "byok_max_concurrent_per_provider", 1)
+    monkeypatch.setattr(settings, "enable_multi_vector", False)
+    monkeypatch.setattr(settings, "enable_jev_grader", False)
+
+    byok_setting = {
+        "provider": "openai",
+        "selected_llm": "gpt-4o",
+        "has_api_key": True,
+        "api_key": "sk-byok-test",
+    }
+    monkeypatch.setattr("src.backend.agents.analyzer.get_active_setting", AsyncMock(return_value=byok_setting))
+    monkeypatch.setattr("src.backend.app.services.llm.get_active_setting", AsyncMock(return_value=byok_setting))
+    monkeypatch.setattr("src.backend.app.services.crag.get_active_setting", AsyncMock(return_value=byok_setting))
+    monkeypatch.setattr(
+        "src.backend.agents.analyzer.fetch_policy_rules",
+        lambda policy_id, org_id=None: [{"name": "Liability", "query": "liability"}],
+    )
+    monkeypatch.setattr(
+        "src.backend.agents.analyzer.fetch_contract_metadata",
+        lambda contract_id: {"contract_id": str(contract_id), "name": "test.pdf", "metadata": {}},
+    )
+    monkeypatch.setattr(
+        "src.backend.agents.analyzer.retrieve_relevant_chunks_with_metadata",
+        lambda *args, **kwargs: [{"id": 1, "text": "Liability is capped at fees paid."}],
+    )
+    monkeypatch.setattr("src.backend.agents.analyzer.persist_thread_state", lambda **kwargs: None)
+    monkeypatch.setattr("src.backend.agents.analyzer.persist_eval_metric", lambda *args, **kwargs: None)
+
+    async def fake_invoke_http_provider(**kwargs):
+        if "retrieval_grade" in kwargs["system_prompt"]:
+            return '{"rule_name": "Liability", "retrieval_grade": "CORRECT", "confidence": 0.9, "relevant_chunk_indices": [0], "reasoning": "ok"}'
+        return '{"status": "SATISFIED", "confidence_score": 0.9, "citations": [{"chunk_index": 0, "exact_quote": "Liability is capped at fees paid.", "section_reference": "1"}], "rationale": "ok"}'
+
+    monkeypatch.setattr(crag_mod.hf_service, "_invoke_http_provider", fake_invoke_http_provider)
+
+    engine = ContractAnalysisEngine(checkpointer=MemorySaver())
+    result = await engine.astart_review(
+        contract_id="00000000-0000-0000-0000-000000000001",
+        policy_id=1,
+        thread_id="thread-byok-1",
+        org_id="00000000-0000-0000-0000-000000000010",
+        initiated_by_user_id="00000000-0000-0000-0000-000000000020",
+    )
+
+    assert result["status"] == "AUTO_COMPLETED"
+    assert result["funding_mode"] == "byok"
+
+
+@pytest.mark.asyncio
+async def test_graph_audit_forwards_user_id_for_per_user_rpm(monkeypatch):
+    """Per-user RPM limit must be enforced during graph audits via forwarded user_id."""
+    from langgraph.checkpoint.memory import MemorySaver
+    from src.backend.app.services import crag as crag_mod
+
+    monkeypatch.setattr(settings, "platform_rpm_limit_workspace", 100)
+    monkeypatch.setattr(settings, "platform_rpm_limit_user", 1)
+    monkeypatch.setattr(settings, "enable_multi_vector", False)
+    monkeypatch.setattr(settings, "enable_jev_grader", False)
+
+    platform_setting = {
+        "provider": "openai",
+        "selected_llm": "gpt-4o",
+        "has_api_key": False,
+    }
+    monkeypatch.setattr("src.backend.agents.analyzer.get_active_setting", AsyncMock(return_value=platform_setting))
+    monkeypatch.setattr("src.backend.app.services.llm.get_active_setting", AsyncMock(return_value=platform_setting))
+    monkeypatch.setattr("src.backend.app.services.crag.get_active_setting", AsyncMock(return_value=platform_setting))
+    monkeypatch.setattr(
+        "src.backend.agents.analyzer.fetch_policy_rules",
+        lambda policy_id, org_id=None: [{"name": "Liability", "query": "liability"}],
+    )
+    monkeypatch.setattr(
+        "src.backend.agents.analyzer.fetch_contract_metadata",
+        lambda contract_id: {"contract_id": str(contract_id), "name": "test.pdf", "metadata": {}},
+    )
+    monkeypatch.setattr(
+        "src.backend.agents.analyzer.retrieve_relevant_chunks_with_metadata",
+        lambda *args, **kwargs: [{"id": 1, "text": "Liability is capped at fees paid."}],
+    )
+    monkeypatch.setattr("src.backend.agents.analyzer.persist_thread_state", lambda **kwargs: None)
+
+    async def fake_invoke_http_provider(**kwargs):
+        return '{"rule_name": "Liability", "retrieval_grade": "CORRECT", "confidence": 0.9, "relevant_chunk_indices": [0], "reasoning": "ok"}'
+
+    monkeypatch.setattr(crag_mod.hf_service, "_invoke_http_provider", fake_invoke_http_provider)
+
+    engine = ContractAnalysisEngine(checkpointer=MemorySaver())
+    # 1st LLM call (grader) uses the 1 per-user RPM slot; 2nd LLM call (auditor) hits per-user RPM limit!
+    result = await engine.astart_review(
+        contract_id="00000000-0000-0000-0000-000000000001",
+        policy_id=1,
+        thread_id="thread-user-rpm-1",
+        org_id="00000000-0000-0000-0000-000000000010",
+        initiated_by_user_id="00000000-0000-0000-0000-000000000020",
+    )
+
+    assert result["status"] == "FAILED"
+    assert result["error_code"] == "RATE_LIMIT_EXCEEDED"
+    assert "Platform rate limit reached (rpm)" in result["failure_reason"]
+

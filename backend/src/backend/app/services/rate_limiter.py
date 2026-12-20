@@ -348,6 +348,8 @@ class RateLimiter:
         now = _utc_now()
 
         if mode == FundingMode.BYOK:
+            if kind != "provider":
+                return acquired
             prov_key = f"docusage:rl:conc:byok:{workspace_id or 'default'}:{provider or 'default'}"
             limit = int(settings.byok_max_concurrent_per_provider)
             if not self._acquire_conc_key(prov_key, limit):
