@@ -18,6 +18,13 @@ celery_app.conf.update(
     task_reject_on_worker_lost=True,
     task_soft_time_limit=300,
     task_time_limit=600,
+    worker_enable_remote_control=False,
+    worker_send_task_events=False,
+    result_expires=3600,
+    broker_transport_options={
+        "visibility_timeout": 3600,
+        "polling_interval": 30,
+    },
 )
 
 if settings.r2_auto_migrate_enabled:

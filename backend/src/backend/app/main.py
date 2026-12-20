@@ -45,6 +45,7 @@ def _check_redis() -> bool:
         client = redis.Redis(
             host=settings.redis_host,
             port=settings.redis_port,
+            password=settings.redis_password or None,
             socket_connect_timeout=2,
             socket_timeout=2,
         )
