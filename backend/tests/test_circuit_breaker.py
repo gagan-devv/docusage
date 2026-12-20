@@ -570,3 +570,106 @@ async def test_analyzer_returns_canonical_failed_shape_on_circuit_open(monkeypat
     assert aud_res["compliance_score"] is None
     assert aud_res["awaiting_human_decision"] is False
     assert aud_res["crag_findings"] == []
+
+
+def test_pool_error_never_retries_or_trips_database_circuit_breaker(monkeypatch):
+    import psycopg2.pool
+
+    monkeypatch.setattr(settings, "circuit_breaker_failure_threshold", 2)
+    monkeypatch.setattr(settings, "circuit_breaker_max_retries", 2)
+    monkeypatch.setattr(settings, "circuit_breaker_base_backoff_seconds", 0.0)
+
+    mock_pool = MagicMock()
+    mock_pool.getconn.side_effect = psycopg2.pool.PoolError("connection pool exhausted")
+
+    db_breaker = get_circuit_breaker("database")
+    with patch.object(db_utils, "get_connection_pool", return_value=mock_pool):
+        for _ in range(5):
+            with pytest.raises(psycopg2.pool.PoolError):
+                db_utils.get_db_connection()
+
+    assert mock_pool.getconn.call_count == 5
+    assert db_breaker.state == CircuitState.CLOSED
+    assert db_breaker.failure_count == 0
+
+
+@pytest.mark.asyncio
+async def test_circuit_breaker_call_does_not_block_event_loop_with_sleep():
+    sleeps: list[float] = []
+    breaker = CircuitBreaker(
+        "database",
+        failure_threshold=5,
+        max_retries=2,
+        base_backoff_seconds=1.0,
+        max_backoff_seconds=2.0,
+        sleep_fn=sleeps.append,
+    )
+
+    attempts = 0
+
+    def flaky_sync():
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise ConnectionError("transient")
+        return "ok"
+
+    assert breaker.call(flaky_sync) == "ok"
+    assert attempts == 3
+    assert sleeps == []
+
+
+def test_app_circuit_open_handler_and_auth_routes_return_503(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from src.backend.app import main as main_module
+    from src.backend.app.routes import auth as auth_routes
+
+    client = TestClient(main_module.app)
+
+    monkeypatch.setenv("DOCUSAGE_ENV", "test")
+    monkeypatch.setenv("QA_AUTH_BYPASS", "true")
+
+    with patch.object(
+        auth_routes,
+        "resolve_or_provision_clerk_user",
+        new_callable=AsyncMock,
+        side_effect=CircuitOpenError("database", 12.2),
+    ):
+        resp = client.get("/auth/me", headers={"Authorization": f"Bearer {auth_routes.QA_BYPASS_TOKEN}"})
+
+    assert resp.status_code == 503
+    assert resp.headers.get("Retry-After") == "13"
+    body = resp.json()
+    assert body["error_code"] == "CIRCUIT_OPEN"
+    assert body["dependency"] == "database"
+    assert body["retry_after_seconds"] == pytest.approx(12.2)
+    assert "database" in body["detail"]
+
+    fake_user = SimpleNamespace(
+        id="user-1",
+        email="u@example.com",
+        name="User",
+        org_id="org-1",
+        role="admin",
+        priority=100,
+        is_admin=True,
+        is_personal_workspace=False,
+    )
+    with (
+        patch.object(auth_routes, "resolve_or_provision_clerk_user", new_callable=AsyncMock, return_value=fake_user),
+        patch.object(
+            auth_routes,
+            "fetch_user_full_profile",
+            new_callable=AsyncMock,
+            side_effect=CircuitOpenError("database", 5.0),
+        ),
+    ):
+        resp_profile = client.get(
+            "/auth/profile",
+            headers={"Authorization": f"Bearer {auth_routes.QA_BYPASS_TOKEN}"},
+        )
+
+    assert resp_profile.status_code == 503
+    assert resp_profile.headers.get("Retry-After") == "5"
+    assert resp_profile.json()["error_code"] == "CIRCUIT_OPEN"

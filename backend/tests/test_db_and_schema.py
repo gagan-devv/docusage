@@ -61,6 +61,20 @@ def test_init_pool_fails_closed_without_localhost_fallback(monkeypatch):
     assert calls == ["postgres-prod-missing"]
 
 
+def test_init_pool_uses_bumped_maxconn(monkeypatch):
+    """ThreadedConnectionPool should be initialized with maxconn >= 20."""
+    monkeypatch.setattr(db_module, "connection_pool", None)
+    captured_kwargs = {}
+
+    def fake_threaded_pool(*args, **kwargs):
+        captured_kwargs.update(kwargs)
+        return MagicMock()
+
+    monkeypatch.setattr(psycopg2.pool, "ThreadedConnectionPool", fake_threaded_pool)
+    db_module.init_db_pool()
+    assert captured_kwargs["maxconn"] == 20
+
+
 def test_pgvector_register_vector_called_on_checkout(monkeypatch):
     """Checking out a connection must register the pgvector adapter on that connection."""
     fake_conn = MagicMock()

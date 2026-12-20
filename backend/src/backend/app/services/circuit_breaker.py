@@ -111,11 +111,12 @@ def is_non_retryable_error(exc: BaseException) -> bool:
         "DataError",
         "IntegrityError",
         "NotSupportedError",
+        "PoolError",
         "LLMResponseError",
         "CredentialDecryptionError",
         "AuthenticationError",
         "AuthorizationError",
-    }:
+    } or any(cls.__name__ == "PoolError" for cls in type(exc).__mro__):
         return True
 
     if exc_name in {"LLMUnavailableError", "EmbeddingError"}:
@@ -135,6 +136,15 @@ def is_non_retryable_error(exc: BaseException) -> bool:
             return True
 
     return False
+
+
+def _in_running_event_loop() -> bool:
+    """Return True if called on a thread with a running asyncio event loop."""
+    try:
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
 
 
 class CircuitBreaker:
@@ -324,7 +334,14 @@ class CircuitBreaker:
                             delay,
                         )
                         if delay > 0:
-                            self._sleep(delay)
+                            if _in_running_event_loop():
+                                logger.debug(
+                                    "Skipping synchronous backoff sleep (%.2fs) on '%s' in running asyncio event loop",
+                                    delay,
+                                    self.dependency,
+                                )
+                            else:
+                                self._sleep(delay)
                         continue
 
                     self._on_failure(is_trial)
