@@ -31,21 +31,19 @@ export const PolicyInspector: React.FC<PolicyInspectorProps> = ({
   const deviations = graphState?.deviations ?? [];
   const hasValidMetrics =
     !isFailed &&
-    rawRiskScore !== null &&
+    (rawRiskScore !== null || rawComplianceScore !== null) &&
     (findings.length > 0 || deviations.length > 0 || status === "AUTO_COMPLETED");
 
   const riskInfo = hasValidMetrics && rawRiskScore !== null ? formatRiskScore(rawRiskScore) : null;
+  const effectiveCompliance =
+    rawComplianceScore !== null
+      ? rawComplianceScore
+      : rawRiskScore !== null
+      ? 1 - rawRiskScore
+      : null;
   const complianceRate =
-    hasValidMetrics && rawRiskScore !== null
-      ? Math.max(
-          0,
-          Math.min(
-            100,
-            Math.round(
-              (rawComplianceScore !== null ? rawComplianceScore : 1 - rawRiskScore) * 100
-            )
-          )
-        )
+    hasValidMetrics && effectiveCompliance !== null
+      ? Math.max(0, Math.min(100, Math.round(effectiveCompliance * 100)))
       : null;
 
   return (

@@ -8,6 +8,7 @@ interface DecisionDockProps {
   isSubmitting?: boolean;
   currentStatus?: string;
   awaitingHumanDecision?: boolean;
+  failureReason?: string | null;
 }
 
 export const DecisionDock: React.FC<DecisionDockProps> = ({
@@ -15,6 +16,7 @@ export const DecisionDock: React.FC<DecisionDockProps> = ({
   isSubmitting = false,
   currentStatus,
   awaitingHumanDecision = false,
+  failureReason = null,
 }) => {
   const [feedback, setFeedback] = useState("");
   const [lastAction, setLastAction] = useState<string | null>(null);
@@ -27,8 +29,12 @@ export const DecisionDock: React.FC<DecisionDockProps> = ({
     }
   };
 
-  const isResolved = currentStatus === "APPROVED_BY_LEGAL" || currentStatus === "REJECTED_BY_LEGAL";
-  const isDisabled = isSubmitting || isResolved || awaitingHumanDecision !== true;
+  const isFailed = currentStatus === "FAILED" || Boolean(failureReason);
+  const isResolved =
+    currentStatus === "APPROVED_BY_LEGAL" ||
+    currentStatus === "REJECTED_BY_LEGAL" ||
+    currentStatus === "AUTO_COMPLETED";
+  const isDisabled = isSubmitting || isFailed || isResolved || awaitingHumanDecision !== true;
 
   return (
     <div className="border-t border-border bg-surface p-3 sm:p-4 sticky bottom-0 z-20 shadow-2xl safe-pb transition-colors duration-150">
