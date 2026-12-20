@@ -226,8 +226,14 @@ def test_circuit_breaker_opens_fails_fast_and_recovers_after_cooldown():
     assert exc_info.value.error_code == "CIRCUIT_OPEN"
 
     now[0] += 31.0
-    assert breaker.state == CircuitState.HALF_OPEN
-    assert breaker.call(lambda: "ok") == "ok"
+    observed_state_during_trial = []
+
+    def _trial():
+        observed_state_during_trial.append(breaker.state)
+        return "ok"
+
+    assert breaker.call(_trial) == "ok"
+    assert observed_state_during_trial == [CircuitState.HALF_OPEN]
     assert breaker.state == CircuitState.CLOSED
 
 
