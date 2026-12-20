@@ -209,4 +209,41 @@ describe("API Client, Clerk Bearer Injection, X-Org-Id & Fail-Closed Flows", () 
     await expect(api.getMe()).rejects.toThrow(/401/);
     expect(capturedAuthHeader).toBeNull();
   });
+
+  it("public previewInvitation resolves immediately without waiting for Clerk auth readiness", async () => {
+    setActiveOrgId("org-stale-99");
+    let capturedAuthHeader: string | null = "unexpected";
+    let capturedOrgHeader: string | null = "unexpected";
+
+    router.get("/invitations/tok-123", (req) => {
+      capturedAuthHeader = req.headers.get("Authorization");
+      capturedOrgHeader = req.headers.get("X-Org-Id");
+      return {
+        status: 200,
+        json: {
+          invitation: {
+            id: "inv-1",
+            org_id: "org-1",
+            org_name: "Acme Legal",
+            email: "new@acme.com",
+            role_id: 2,
+            role_name: "Counsel",
+            status: "pending",
+          },
+        },
+      };
+    });
+
+    mockUseAuth.mockReturnValue({
+      getToken: vi.fn().mockImplementation(() => new Promise(() => {})),
+      isLoaded: false,
+      isSignedIn: false,
+    });
+    render(<AuthTokenBridge />);
+
+    const res = await api.previewInvitation("tok-123");
+    expect(res.invitation.org_name).toBe("Acme Legal");
+    expect(capturedAuthHeader).toBeNull();
+    expect(capturedOrgHeader).toBeNull();
+  });
 });

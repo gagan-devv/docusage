@@ -5,6 +5,8 @@ import { Navbar } from "@/components/layout/Navbar";
 import { useTheme } from "@/components/theme/ThemeProvider";
 import { api } from "@/lib/api";
 import { ModelProvider, UserSetting, OllamaModelTag } from "@/types";
+import { FundingModeBadge } from "@/components/settings/FundingModeBadge";
+import { getProviderReadiness } from "@/components/settings/providerReadiness";
 import {
   Settings,
   Cpu,
@@ -115,15 +117,10 @@ export default function SettingsPage() {
       : currentProvider.embedding_models
     : [];
 
-  const activeProviderMeta = providers.find((p) => p.id === activeSetting?.provider);
-  const activeProviderName =
-    activeProviderMeta?.name ||
-    (activeSetting?.provider ? activeSetting.provider.toUpperCase() : "Local");
-  const isProviderReady = activeSetting
-    ? activeSetting.is_configured ?? !(activeSetting.missing_credentials ?? false)
-    : true;
-  const providerStatusLabel =
-    activeSetting?.status_label || (isProviderReady ? "Ready" : "Missing API Key");
+  const { activeProviderName, isProviderReady, providerStatusLabel } = getProviderReadiness(
+    providers,
+    activeSetting,
+  );
 
   return (
     <div className="min-h-screen flex flex-col bg-canvas text-foreground transition-colors duration-150">
@@ -231,18 +228,7 @@ export default function SettingsPage() {
                   </span>
                 </div>
               )}
-              {activeSetting?.funding_mode && (
-                <span
-                  data-testid="funding-mode-badge"
-                  className={`font-mono text-[10px] font-semibold px-2 py-0.5 rounded border ${
-                    activeSetting.funding_mode === "platform"
-                      ? "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30"
-                      : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
-                  }`}
-                >
-                  {activeSetting.funding_mode === "platform" ? "Platform-Funded" : "BYOK"}
-                </span>
-              )}
+              <FundingModeBadge fundingMode={activeSetting?.funding_mode} />
             </div>
           </div>
 
