@@ -181,15 +181,24 @@ def test_retry_ingestion_endpoint_rbac_and_state_reset():
             resp_404 = client.post(f"/contracts/{contract_id}/retry-ingestion")
         assert resp_404.status_code == 404
 
-        # 3. Success: resets to queued, clears error, enqueues Celery task, returns updated ContractResponse
+        # 3. Success: resets to queued BEFORE delay(), clears error, enqueues Celery task, returns updated ContractResponse
+        call_order = []
         mock_async_result = MagicMock()
         mock_async_result.id = "retry-task-123"
-        mock_update = AsyncMock()
+
+        async def record_update(*args, **kwargs):
+            call_order.append(("update", kwargs.get("ingestion_status")))
+
+        def record_delay(*args, **kwargs):
+            call_order.append(("delay", args))
+            return mock_async_result
+
+        mock_update = AsyncMock(side_effect=record_update)
         with patch("src.backend.app.routes.auth.check_contract_access", new_callable=AsyncMock, return_value=True), \
              patch("src.backend.app.routes.contracts.get_contract", new_callable=AsyncMock, side_effect=[failed_contract, queued_contract]), \
              patch("src.backend.app.services.contracts.update_contract_ingestion_state", mock_update), \
              patch("src.backend.worker.tasks.ingest_contract_task") as mock_task:
-            mock_task.delay.return_value = mock_async_result
+            mock_task.delay.side_effect = record_delay
             resp_ok = client.post(f"/contracts/{contract_id}/retry-ingestion")
 
         assert resp_ok.status_code == 200
@@ -198,6 +207,34 @@ def test_retry_ingestion_endpoint_rbac_and_state_reset():
         assert body["ingestion_error"] is None
         assert body["task_id"] == "retry-task-123"
         mock_task.delay.assert_called_once_with(contract_id, "data/contracts/vendor.pdf")
-        assert mock_update.await_count == 2
+        assert mock_update.await_count == 1
+        assert call_order[0] == ("update", "queued")
+        assert call_order[1][0] == "delay"
+
+        # 4. 409 Conflict when contract is already 'queued' or 'processing'
+        for active_status in ("queued", "processing"):
+            active_contract = failed_contract.model_copy(update={"ingestion_status": active_status})
+            mock_update_409 = AsyncMock()
+            with patch("src.backend.app.routes.auth.check_contract_access", new_callable=AsyncMock, return_value=True), \
+                 patch("src.backend.app.routes.contracts.get_contract", new_callable=AsyncMock, return_value=active_contract), \
+                 patch("src.backend.app.services.contracts.update_contract_ingestion_state", mock_update_409), \
+                 patch("src.backend.worker.tasks.ingest_contract_task") as mock_task_409:
+                resp_409 = client.post(f"/contracts/{contract_id}/retry-ingestion")
+            assert resp_409.status_code == 409
+            mock_update_409.assert_not_awaited()
+            mock_task_409.delay.assert_not_called()
+
+        # 5. Marks 'failed' when both Celery delay and sync fallback fail
+        mock_update_fail = AsyncMock()
+        with patch("src.backend.app.routes.auth.check_contract_access", new_callable=AsyncMock, return_value=True), \
+             patch("src.backend.app.routes.contracts.get_contract", new_callable=AsyncMock, return_value=failed_contract), \
+             patch("src.backend.app.services.contracts.update_contract_ingestion_state", mock_update_fail), \
+             patch("src.backend.worker.tasks.ingest_contract_task") as mock_task_fail, \
+             patch("src.backend.worker.tasks.ingest_contract", side_effect=RuntimeError("sync parse failed")):
+            mock_task_fail.delay.side_effect = ConnectionError("broker down")
+            resp_503 = client.post(f"/contracts/{contract_id}/retry-ingestion")
+        assert resp_503.status_code == 503
+        statuses = [call.kwargs["ingestion_status"] for call in mock_update_fail.await_args_list]
+        assert statuses == ["queued", "failed"]
     finally:
         app.dependency_overrides.clear()

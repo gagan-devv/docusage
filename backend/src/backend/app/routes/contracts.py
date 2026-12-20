@@ -154,18 +154,19 @@ async def _enqueue_or_run_ingestion(contract_id: str, file_path: str) -> tuple[O
     """Enqueue Celery ingestion task, falling back to synchronous ingestion if broker is unavailable."""
     from src.backend.app.services.contracts import update_contract_ingestion_state
 
+    # Persist 'queued' before enqueueing so a fast worker's 'processing' state cannot be overwritten.
+    await update_contract_ingestion_state(
+        contract_id,
+        ingestion_status="queued",
+        task_id=None,
+        ingestion_error=None,
+    )
+
     try:
         from src.backend.worker.tasks import ingest_contract_task
         async_result = ingest_contract_task.delay(contract_id, file_path)
         task_id = getattr(async_result, "id", None)
-        ingestion_status = "queued"
-        await update_contract_ingestion_state(
-            contract_id,
-            ingestion_status=ingestion_status,
-            task_id=task_id,
-            ingestion_error=None,
-        )
-        return task_id, ingestion_status
+        return task_id, "queued"
     except Exception:
         try:
             from src.backend.worker.tasks import ingest_contract
@@ -309,18 +310,15 @@ async def get_contract_by_id(contract_id: str = Depends(get_accessible_contract_
 
 @router.post("/{contract_id}/retry-ingestion", response_model=ContractResponse)
 async def retry_contract_ingestion(contract_id: str = Depends(get_editable_contract_id)):
-    from src.backend.app.services.contracts import update_contract_ingestion_state
-
     contract = await get_contract(contract_id)
     if not contract:
         raise HTTPException(status_code=404, detail="Contract not found")
 
-    await update_contract_ingestion_state(
-        contract.id,
-        ingestion_status="queued",
-        task_id=None,
-        ingestion_error=None,
-    )
+    if contract.ingestion_status in {"queued", "processing"}:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Contract ingestion is already {contract.ingestion_status}",
+        )
 
     task_id, ingestion_status = await _enqueue_or_run_ingestion(contract.id, contract.file_path)
 
