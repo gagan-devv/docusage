@@ -174,6 +174,7 @@ def test_audit_blocked_with_provider_not_configured_when_cloud_key_missing():
 
 def test_audit_blocked_when_local_provider_lacks_hf_token(monkeypatch):
     monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.setattr("src.backend.app.services.llm.settings.hf_token", "")
     engine = ContractAnalysisEngine(checkpointer=MemorySaver())
     cid = str(uuid.uuid4())
     thread_id = "test-local-no-hf-token-001"
