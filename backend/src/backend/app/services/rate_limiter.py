@@ -2,6 +2,7 @@ import logging
 import threading
 import time
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
@@ -16,6 +17,40 @@ class FundingMode(str, Enum):
 
     PLATFORM = "platform"
     BYOK = "byok"
+
+
+@dataclass(frozen=True)
+class RateLimitContext:
+    """Bundled rate-limit identity and funding metadata."""
+
+    funding_mode: FundingMode | str
+    workspace_id: Optional[str] = None
+    user_id: Optional[str] = None
+    provider: str = "default"
+
+    @property
+    def mode(self) -> FundingMode:
+        return self.funding_mode if isinstance(self.funding_mode, FundingMode) else FundingMode(self.funding_mode)
+
+
+def _resolve_context(
+    ctx: Optional[RateLimitContext],
+    *,
+    funding_mode: Optional[FundingMode | str] = None,
+    workspace_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    provider: str = "default",
+) -> RateLimitContext:
+    if ctx is not None:
+        return ctx
+    if funding_mode is None:
+        raise ValueError("Either ctx or funding_mode must be provided")
+    return RateLimitContext(
+        funding_mode=funding_mode,
+        workspace_id=workspace_id,
+        user_id=user_id,
+        provider=provider,
+    )
 
 
 def resolve_funding_mode(
@@ -231,8 +266,9 @@ class RateLimiter:
 
     def check_and_consume_request(
         self,
+        ctx: Optional[RateLimitContext] = None,
         *,
-        funding_mode: FundingMode | str,
+        funding_mode: Optional[FundingMode | str] = None,
         workspace_id: Optional[str] = None,
         user_id: Optional[str] = None,
         estimated_tokens: int = 0,
@@ -241,9 +277,18 @@ class RateLimiter:
 
         BYOK requests are never subjected to platform RPM/TPD quotas.
         """
-        mode = FundingMode(funding_mode)
+        rl_ctx = _resolve_context(
+            ctx,
+            funding_mode=funding_mode,
+            workspace_id=workspace_id,
+            user_id=user_id,
+        )
+        mode = rl_ctx.mode
         if mode == FundingMode.BYOK:
             return
+
+        ws_id = rl_ctx.workspace_id
+        usr_id = rl_ctx.user_id
 
         now = _utc_now()
         now_ts = now.timestamp()
@@ -255,10 +300,10 @@ class RateLimiter:
         ws_tpd_limit = int(settings.platform_tpd_limit_workspace)
         user_tpd_limit = int(settings.platform_tpd_limit_user)
 
-        ws_rpm_key = f"docusage:rl:rpm:ws:{workspace_id}:{minute_bucket}" if workspace_id else None
-        user_rpm_key = f"docusage:rl:rpm:usr:{user_id}:{minute_bucket}" if user_id else None
-        ws_tpd_key = f"docusage:rl:tpd:ws:{workspace_id}:{day_bucket}" if workspace_id else None
-        user_tpd_key = f"docusage:rl:tpd:usr:{user_id}:{day_bucket}" if user_id else None
+        ws_rpm_key = f"docusage:rl:rpm:ws:{ws_id}:{minute_bucket}" if ws_id else None
+        user_rpm_key = f"docusage:rl:rpm:usr:{usr_id}:{minute_bucket}" if usr_id else None
+        ws_tpd_key = f"docusage:rl:tpd:ws:{ws_id}:{day_bucket}" if ws_id else None
+        user_tpd_key = f"docusage:rl:tpd:usr:{usr_id}:{day_bucket}" if usr_id else None
 
         # 1. Check RPM limits before consuming any quota
         if ws_rpm_key and self._get_counter(ws_rpm_key, now_ts) >= ws_rpm_limit:
@@ -304,23 +349,25 @@ class RateLimiter:
         if user_rpm_key:
             self._incr_counter(user_rpm_key, 1, 60, now_ts)
         if estimated_tokens > 0:
-            self.record_token_usage(
-                funding_mode=mode,
-                workspace_id=workspace_id,
-                user_id=user_id,
-                tokens=estimated_tokens,
-            )
+            self.record_token_usage(rl_ctx, tokens=estimated_tokens)
 
     def record_token_usage(
         self,
+        ctx: Optional[RateLimitContext] = None,
         *,
-        funding_mode: FundingMode | str,
+        funding_mode: Optional[FundingMode | str] = None,
         workspace_id: Optional[str] = None,
         user_id: Optional[str] = None,
         tokens: int,
     ) -> None:
         """Record token usage against platform TPD quotas (no-op for BYOK)."""
-        mode = FundingMode(funding_mode)
+        rl_ctx = _resolve_context(
+            ctx,
+            funding_mode=funding_mode,
+            workspace_id=workspace_id,
+            user_id=user_id,
+        )
+        mode = rl_ctx.mode
         if mode == FundingMode.BYOK or tokens <= 0:
             return
 
@@ -328,29 +375,37 @@ class RateLimiter:
         now_ts = now.timestamp()
         day_bucket = now.strftime("%Y-%m-%d")
 
-        if workspace_id:
-            self._incr_counter(f"docusage:rl:tpd:ws:{workspace_id}:{day_bucket}", int(tokens), 86400, now_ts)
-        if user_id:
-            self._incr_counter(f"docusage:rl:tpd:usr:{user_id}:{day_bucket}", int(tokens), 86400, now_ts)
+        if rl_ctx.workspace_id:
+            self._incr_counter(f"docusage:rl:tpd:ws:{rl_ctx.workspace_id}:{day_bucket}", int(tokens), 86400, now_ts)
+        if rl_ctx.user_id:
+            self._incr_counter(f"docusage:rl:tpd:usr:{rl_ctx.user_id}:{day_bucket}", int(tokens), 86400, now_ts)
 
     def acquire_concurrency(
         self,
+        ctx: Optional[RateLimitContext] = None,
         *,
-        funding_mode: FundingMode | str,
+        funding_mode: Optional[FundingMode | str] = None,
         workspace_id: Optional[str] = None,
         user_id: Optional[str] = None,
         provider: str = "default",
         kind: str = "audit",
     ) -> List[str]:
         """Acquire concurrency slots and return acquired keys for guaranteed release."""
-        mode = FundingMode(funding_mode)
+        rl_ctx = _resolve_context(
+            ctx,
+            funding_mode=funding_mode,
+            workspace_id=workspace_id,
+            user_id=user_id,
+            provider=provider,
+        )
+        mode = rl_ctx.mode
         acquired: List[str] = []
         now = _utc_now()
 
         if mode == FundingMode.BYOK:
             if kind != "provider":
                 return acquired
-            prov_key = f"docusage:rl:conc:byok:{workspace_id or 'default'}:{provider or 'default'}"
+            prov_key = f"docusage:rl:conc:byok:{rl_ctx.workspace_id or 'default'}:{rl_ctx.provider or 'default'}"
             limit = int(settings.byok_max_concurrent_per_provider)
             if not self._acquire_conc_key(prov_key, limit):
                 available_at, retry_after = _format_available_at(now, self._CONCURRENCY_RETRY_SECONDS)
@@ -368,8 +423,8 @@ class RateLimiter:
             return acquired
 
         try:
-            if workspace_id:
-                ws_key = f"docusage:rl:conc:ws:{workspace_id}"
+            if rl_ctx.workspace_id:
+                ws_key = f"docusage:rl:conc:ws:{rl_ctx.workspace_id}"
                 ws_limit = int(settings.platform_max_concurrent_audits_workspace)
                 if not self._acquire_conc_key(ws_key, ws_limit):
                     available_at, retry_after = _format_available_at(now, self._CONCURRENCY_RETRY_SECONDS)
@@ -381,8 +436,8 @@ class RateLimiter:
                     )
                 acquired.append(ws_key)
 
-            if user_id:
-                user_key = f"docusage:rl:conc:usr:{user_id}"
+            if rl_ctx.user_id:
+                user_key = f"docusage:rl:conc:usr:{rl_ctx.user_id}"
                 user_limit = int(settings.platform_max_concurrent_audits_user)
                 if not self._acquire_conc_key(user_key, user_limit):
                     available_at, retry_after = _format_available_at(now, self._CONCURRENCY_RETRY_SECONDS)
@@ -410,20 +465,22 @@ class RateLimiter:
     @asynccontextmanager
     async def audit_slot(
         self,
+        ctx: Optional[RateLimitContext] = None,
         *,
-        funding_mode: FundingMode | str,
+        funding_mode: Optional[FundingMode | str] = None,
         workspace_id: Optional[str] = None,
         user_id: Optional[str] = None,
         provider: str = "default",
     ):
         """Acquire an audit concurrency slot and always release it in finally."""
-        acquired = self.acquire_concurrency(
+        rl_ctx = _resolve_context(
+            ctx,
             funding_mode=funding_mode,
             workspace_id=workspace_id,
             user_id=user_id,
             provider=provider,
-            kind="audit",
         )
+        acquired = self.acquire_concurrency(rl_ctx, kind="audit")
         try:
             yield
         finally:
@@ -432,20 +489,22 @@ class RateLimiter:
     @asynccontextmanager
     async def provider_slot(
         self,
+        ctx: Optional[RateLimitContext] = None,
         *,
-        funding_mode: FundingMode | str,
+        funding_mode: Optional[FundingMode | str] = None,
         workspace_id: Optional[str] = None,
         user_id: Optional[str] = None,
         provider: str = "default",
     ):
         """Acquire a provider concurrency slot (BYOK cap) and always release in finally."""
-        acquired = self.acquire_concurrency(
+        rl_ctx = _resolve_context(
+            ctx,
             funding_mode=funding_mode,
             workspace_id=workspace_id,
             user_id=user_id,
             provider=provider,
-            kind="provider",
         )
+        acquired = self.acquire_concurrency(rl_ctx, kind="provider")
         try:
             yield
         finally:
@@ -454,20 +513,22 @@ class RateLimiter:
     @contextmanager
     def sync_provider_slot(
         self,
+        ctx: Optional[RateLimitContext] = None,
         *,
-        funding_mode: FundingMode | str,
+        funding_mode: Optional[FundingMode | str] = None,
         workspace_id: Optional[str] = None,
         user_id: Optional[str] = None,
         provider: str = "default",
     ):
         """Synchronous provider concurrency slot context manager."""
-        acquired = self.acquire_concurrency(
+        rl_ctx = _resolve_context(
+            ctx,
             funding_mode=funding_mode,
             workspace_id=workspace_id,
             user_id=user_id,
             provider=provider,
-            kind="provider",
         )
+        acquired = self.acquire_concurrency(rl_ctx, kind="provider")
         try:
             yield
         finally:

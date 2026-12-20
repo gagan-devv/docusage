@@ -19,6 +19,7 @@ from src.backend.app.services.provider_manager import (
     is_safe_ollama_url,
 )
 from src.backend.app.services.rate_limiter import (
+    RateLimitContext,
     RateLimitExceededError,
     rate_limiter,
     resolve_funding_mode,
@@ -360,11 +361,13 @@ class HFInferenceService:
             },
         )
 
-        rate_limiter.check_and_consume_request(
+        rl_ctx = RateLimitContext(
             funding_mode=funding_mode,
             workspace_id=org_id,
             user_id=user_id,
+            provider=provider,
         )
+        rate_limiter.check_and_consume_request(rl_ctx)
 
         if provider in ("openai", "anthropic", "gemini", "ollama"):
             target_model = model or active_setting.get("selected_llm") or self.default_model
@@ -386,20 +389,10 @@ class HFInferenceService:
                     1,
                     (len(system_prompt) + len(user_prompt) + len(raw_content)) // 4,
                 )
-                rate_limiter.record_token_usage(
-                    funding_mode=funding_mode,
-                    workspace_id=org_id,
-                    user_id=user_id,
-                    tokens=estimated_tokens,
-                )
+                rate_limiter.record_token_usage(rl_ctx, tokens=estimated_tokens)
                 return parsed
 
-            async with rate_limiter.provider_slot(
-                funding_mode=funding_mode,
-                workspace_id=org_id,
-                user_id=user_id,
-                provider=provider,
-            ):
+            async with rate_limiter.provider_slot(rl_ctx):
                 try:
                     return await breaker.acall(_invoke_and_parse)
                 except (CircuitOpenError, LLMUnavailableError, LLMResponseError, RateLimitExceededError):
@@ -412,12 +405,7 @@ class HFInferenceService:
                     ) from exc
 
         if provider == "local":
-            async with rate_limiter.provider_slot(
-                funding_mode=funding_mode,
-                workspace_id=org_id,
-                user_id=user_id,
-                provider=provider,
-            ):
+            async with rate_limiter.provider_slot(rl_ctx):
                 result = await self._invoke_hf_provider(
                     system_prompt=system_prompt,
                     user_prompt=user_prompt,
@@ -429,12 +417,7 @@ class HFInferenceService:
                     1,
                     (len(system_prompt) + len(user_prompt) + len(json.dumps(result))) // 4,
                 )
-                rate_limiter.record_token_usage(
-                    funding_mode=funding_mode,
-                    workspace_id=org_id,
-                    user_id=user_id,
-                    tokens=estimated_tokens,
-                )
+                rate_limiter.record_token_usage(rl_ctx, tokens=estimated_tokens)
                 return result
 
         raise ProviderNotConfiguredError(f"Unsupported LLM provider: {provider}")

@@ -273,3 +273,70 @@ def test_platform_funded_workspace_throttled_while_byok_bypasses_platform_quotas
             workspace_id="ws-byok",
             user_id="user-1",
         )
+
+
+def test_platform_funded_workspace_with_platform_key_not_blocked_as_unconfigured(monkeypatch):
+    """Platform-funded workspace with platform env key passes readiness and runs audit."""
+    from src.backend.app.services.crag import CRAGFinding
+    from src.backend.app.services.provider_manager import evaluate_provider_readiness
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-platform-e2e")
+    readiness = evaluate_provider_readiness(
+        provider="openai",
+        has_api_key=False,
+        funding_mode="platform",
+    )
+    assert readiness["is_configured"] is True
+    assert readiness["missing_credentials"] is False
+
+    engine = ContractAnalysisEngine(checkpointer=PostgresCheckpointSaver(MemorySaver()))
+    cid = str(uuid.uuid4())
+    thread_id = "test-platform-ready-e2e"
+
+    with (
+        patch("src.backend.agents.analyzer.settings.enable_multi_vector", False),
+        patch(
+            "src.backend.agents.analyzer.fetch_policy_rules",
+            return_value=[{"name": "Liability Cap", "query": "liability", "threshold": 0.5}],
+        ),
+        patch(
+            "src.backend.agents.analyzer.fetch_contract_metadata",
+            return_value={"contract_id": cid, "name": "MSA.pdf", "metadata": {}},
+        ),
+        patch(
+            "src.backend.agents.analyzer.retrieve_relevant_chunks_with_metadata",
+            return_value=[{"id": 1, "text": "Liability is capped at 12 months fees."}],
+        ),
+        patch(
+            "src.backend.agents.analyzer.get_active_setting",
+            new_callable=AsyncMock,
+            return_value={
+                "provider": "openai",
+                "selected_llm": "gpt-4o",
+                "has_api_key": False,
+                "funding_mode": "platform",
+                **readiness,
+            },
+        ),
+        patch(
+            "src.backend.agents.analyzer.execute_crag_audit_pipeline",
+            new_callable=AsyncMock,
+            return_value=[
+                CRAGFinding(
+                    rule_name="Liability Cap",
+                    status="SATISFIED",
+                    rationale="Liability is capped.",
+                    confidence_score=0.95,
+                    citations=[],
+                )
+            ],
+        ) as mock_crag,
+        patch("src.backend.agents.analyzer.persist_eval_metric"),
+        patch("src.backend.agents.analyzer.track_contract_evaluation"),
+        patch("src.backend.agents.analyzer.persist_thread_state"),
+    ):
+        result = engine.start_review(contract_id=cid, policy_id=1, thread_id=thread_id, org_id=ORG_A)
+
+    mock_crag.assert_awaited_once()
+    assert result["status"] != "FAILED"
+    assert result["error_code"] is None
