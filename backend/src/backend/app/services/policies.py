@@ -131,9 +131,6 @@ async def list_policies(
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
-        ensure_default_policies_seeded(cursor, org_id=str(org_id))
-        conn.commit()
-
         cursor.execute(
             "SELECT id, name, rules, org_id FROM policies WHERE org_id = %s ORDER BY id LIMIT %s OFFSET %s",
             (str(org_id), limit, skip),

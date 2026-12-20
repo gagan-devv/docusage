@@ -1,3 +1,4 @@
+import { NextResponse } from "next/server";
 import { clerkMiddleware, createRouteMatcher } from "@clerk/nextjs/server";
 
 const isPublicRoute = createRouteMatcher([
@@ -9,7 +10,15 @@ const isPublicRoute = createRouteMatcher([
   "/__clerk(.*)",
 ]);
 
-export default clerkMiddleware(
+function isQaAuthBypassEnabled(): boolean {
+  return (
+    process.env.NEXT_PUBLIC_QA_AUTH_BYPASS === "1" &&
+    process.env.ENVIRONMENT !== "production" &&
+    process.env.NEXT_PUBLIC_ENVIRONMENT !== "production"
+  );
+}
+
+const clerkAuthMiddleware = clerkMiddleware(
   async (auth, request) => {
     if (!isPublicRoute(request)) {
       await auth.protect();
@@ -21,6 +30,15 @@ export default clerkMiddleware(
     frontendApiProxy: { enabled: true },
   },
 );
+
+export default function middleware(
+  ...args: Parameters<typeof clerkAuthMiddleware>
+) {
+  if (isQaAuthBypassEnabled()) {
+    return NextResponse.next();
+  }
+  return clerkAuthMiddleware(...args);
+}
 
 export const config = {
   matcher: [

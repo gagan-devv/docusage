@@ -221,21 +221,23 @@ def test_jit_provisioning_creates_personal_workspace_and_is_idempotent(monkeypat
     conn.add_handler("FROM organization_members m", handler=_resolve_membership)
     _patch_fake_db(monkeypatch, conn)
 
-    # First sign-in creates user + personal workspace + Owner role + membership
+    # First sign-in creates user only, with no seeded organization or policies
     u1 = asyncio.run(resolve_or_provision_clerk_user("user_new_1", email="fresh@example.com", name="Fresh User"))
     assert u1.email == "fresh@example.com"
-    assert u1.is_personal_workspace is True
-    assert u1.is_admin is True
-    assert u1.priority == 100
-    assert len(state["orgs"]) == 1
-    assert len(state["members"]) == 1
+    assert u1.org_id == ""
+    assert u1.role == ""
+    assert u1.is_personal_workspace is False
+    assert u1.is_admin is False
+    assert u1.priority == 0
+    assert len(state["orgs"]) == 0
+    assert len(state["members"]) == 0
 
-    # Second sign-in reuses the exact same user & workspace (idempotent)
+    # Second sign-in reuses the exact same user (idempotent)
     u2 = asyncio.run(resolve_or_provision_clerk_user("user_new_1", email="fresh@example.com", name="Fresh User"))
     assert u2.id == u1.id
-    assert u2.org_id == u1.org_id
-    assert len(state["orgs"]) == 1
-    assert len(state["members"]) == 1
+    assert u2.org_id == ""
+    assert len(state["orgs"]) == 0
+    assert len(state["members"]) == 0
 
 
 def test_forged_or_foreign_x_org_id_fails_closed(monkeypatch):
@@ -384,3 +386,73 @@ def test_user_profile_fetch_and_update_offline(monkeypatch):
     updated = asyncio.run(save_user_profile(user_id, {"title": "General Counsel"}, org_id=org_id))
     assert updated["id"] == user_id
     assert any("UPDATE users SET title = %s WHERE id = %s" in q[0] for q in conn.executed_queries)
+
+
+def test_qa_auth_bypass_rejected_by_default_and_in_production(monkeypatch):
+    configure_clerk_jwks_mock(monkeypatch)
+    client = TestClient(app)
+
+    # 1. Unset (default) -> 401
+    monkeypatch.delenv("QA_AUTH_BYPASS", raising=False)
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.setattr(config_mod.settings, "qa_auth_bypass", False)
+    monkeypatch.setattr(config_mod.settings, "environment", "development")
+
+    resp = client.get("/auth/me", headers={"Authorization": "Bearer qa-bypass-token"})
+    assert resp.status_code == 401
+
+    # 2. Explicitly 0 -> 401
+    monkeypatch.setenv("QA_AUTH_BYPASS", "0")
+    resp = client.get("/auth/me", headers={"Authorization": "Bearer qa-bypass-token"})
+    assert resp.status_code == 401
+
+    # 3. QA_AUTH_BYPASS=1 but ENVIRONMENT=production -> 401 (must never bypass in production)
+    monkeypatch.setenv("QA_AUTH_BYPASS", "1")
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    resp = client.get("/auth/me", headers={"Authorization": "Bearer qa-bypass-token"})
+    assert resp.status_code == 401
+
+    # 4. QA_AUTH_BYPASS=1 and ENVIRONMENT=development -> resolves empty QA user (no seeded org/policies)
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("DOCUSAGE_ENV", "test")
+    qa_user = CurrentUser(
+        id=str(uuid.uuid4()),
+        email="qa-admin@docusage.local",
+        name="QA Admin",
+        org_id="",
+        role="",
+        priority=0,
+        is_admin=False,
+        is_personal_workspace=False,
+    )
+    called_with = {}
+
+    async def _fake_resolve(**kwargs):
+        called_with.update(kwargs)
+        return qa_user
+
+    monkeypatch.setattr("src.backend.app.routes.auth.resolve_or_provision_clerk_user", _fake_resolve)
+    resp = client.get("/auth/me", headers={"Authorization": "Bearer qa-bypass-token"})
+    assert resp.status_code == 200
+    body = resp.json()["user"]
+    assert body["email"] == "qa-admin@docusage.local"
+    assert body["org_id"] == ""
+    assert body["is_admin"] is False
+    assert body["role"] == ""
+    assert called_with["clerk_id"] == "qa-bypass-admin"
+
+
+def test_create_organization_does_not_seed_policies(monkeypatch):
+    uid = str(uuid.uuid4())
+    conn = FakePGConnection()
+    conn.add_handler(
+        "INSERT INTO organizations",
+        handler=lambda _sql, params: [(params[0], params[1], params[2], False)],
+    )
+    conn.add_handler("INSERT INTO organization_roles", rows=[(1,)])
+    conn.add_handler("INSERT INTO organization_members", rows=[])
+    _patch_fake_db(monkeypatch, conn)
+
+    org = asyncio.run(create_organization(uid, name="Acme Legal"))
+    assert org["name"] == "Acme Legal"
+    assert not any("INSERT INTO policies" in q[0] for q in conn.executed_queries)
