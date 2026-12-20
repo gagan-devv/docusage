@@ -104,8 +104,13 @@ export interface GraphState {
   crag_findings?: CRAGFinding[];
   citations?: CRAGCitation[];
   deviations: GraphDeviation[];
-  risk_score: number;
+  risk_score: number | null;
+  compliance_score?: number | null;
   status: string;
+  error?: string | null;
+  failure_reason?: string | null;
+  error_code?: string | null;
+  awaiting_human_decision?: boolean;
   human_action?: "approve" | "reject" | "revise" | null;
   human_feedback?: string | null;
   iteration_count: number;
@@ -114,7 +119,11 @@ export interface GraphState {
 
 export interface AnalysisSession {
   thread_id: string;
+  status?: string;
   is_interrupted: boolean;
+  awaiting_human_decision?: boolean;
+  failure_reason?: string | null;
+  error_code?: string | null;
   next_step: string[];
   state: GraphState;
 }
