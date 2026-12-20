@@ -122,15 +122,21 @@ async function parseErrorDetail(response: Response): Promise<string> {
   return errorDetail;
 }
 
-async function fetchJson<T>(path: string, options?: RequestInit): Promise<T> {
+interface FetchJsonOptions extends RequestInit {
+  /** Bypass Clerk auth readiness and Authorization/X-Org-Id headers for public endpoints. */
+  skipAuth?: boolean;
+}
+
+async function fetchJson<T>(path: string, options?: FetchJsonOptions): Promise<T> {
+  const { skipAuth, ...fetchOptions } = options ?? {};
   const url = `${API_BASE}${path}`;
-  const authHeaders = await getRequestHeaders();
+  const authHeaders = skipAuth ? {} : await getRequestHeaders();
   const response = await fetch(url, {
-    ...options,
+    ...fetchOptions,
     headers: {
       "Content-Type": "application/json",
       ...authHeaders,
-      ...(options?.headers || {}),
+      ...(fetchOptions.headers || {}),
     },
   });
 
@@ -148,7 +154,7 @@ async function fetchJson<T>(path: string, options?: RequestInit): Promise<T> {
 export const api = {
   // System Health
   async getHealth(): Promise<{ status: string; service: string }> {
-    return fetchJson("/health");
+    return fetchJson("/health", { skipAuth: true });
   },
 
   // Authentication & Profile
@@ -209,7 +215,7 @@ export const api = {
   },
 
   async previewInvitation(token: string): Promise<{ invitation: OrgInvitation }> {
-    return fetchJson(`/invitations/${encodeURIComponent(token)}`);
+    return fetchJson(`/invitations/${encodeURIComponent(token)}`, { skipAuth: true });
   },
 
   async acceptInvitationByToken(token: string): Promise<{ org_id: string; org_name: string; role_name: string }> {

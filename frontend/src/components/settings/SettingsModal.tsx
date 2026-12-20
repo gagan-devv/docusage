@@ -4,6 +4,8 @@ import React, { useState, useEffect } from "react";
 import { X, ShieldCheck, Key, Cpu, RefreshCw, Eye, EyeOff, CheckCircle2, AlertCircle } from "lucide-react";
 import { api } from "@/lib/api";
 import { ModelProvider, UserSetting, OllamaModelTag } from "@/types";
+import { FundingModeBadge } from "./FundingModeBadge";
+import { getProviderReadiness } from "./providerReadiness";
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -141,15 +143,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
     }
   };
 
-  const activeProviderMeta = providers.find((p) => p.id === activeSetting?.provider);
-  const activeProviderName =
-    activeProviderMeta?.name ||
-    (activeSetting?.provider ? activeSetting.provider.toUpperCase() : "Local");
-  const isProviderReady = activeSetting
-    ? activeSetting.is_configured ?? !(activeSetting.missing_credentials ?? false)
-    : true;
-  const providerStatusLabel =
-    activeSetting?.status_label || (isProviderReady ? "Ready" : "Missing API Key");
+  const { activeProviderName, isProviderReady, providerStatusLabel } = getProviderReadiness(
+    providers,
+    activeSetting,
+  );
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-200">
@@ -163,18 +160,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
             <div>
               <div className="flex items-center space-x-2">
                 <h3 className="text-sm font-semibold text-foreground">AI Model & Provider Configuration</h3>
-                {activeSetting?.funding_mode && (
-                  <span
-                    data-testid="funding-mode-badge"
-                    className={`font-mono text-[10px] font-semibold px-2 py-0.5 rounded border ${
-                      activeSetting.funding_mode === "platform"
-                        ? "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30"
-                        : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
-                    }`}
-                  >
-                    {activeSetting.funding_mode === "platform" ? "Platform-Funded" : "BYOK"}
-                  </span>
-                )}
+                <FundingModeBadge fundingMode={activeSetting?.funding_mode} />
               </div>
               <p className="text-[11px] text-foreground-muted">Configure Cloud LLM providers, local Ollama models, and encrypted vault credentials</p>
             </div>

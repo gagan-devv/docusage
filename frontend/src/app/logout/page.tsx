@@ -64,10 +64,10 @@ export default function LogoutPage() {
             </Link>
 
             <Link
-              href="/"
+              href="/privacy"
               className="w-full py-2.5 px-4 rounded-xl bg-surface-secondary border border-border hover:bg-surface-tertiary text-foreground text-xs font-medium transition-colors flex items-center justify-center space-x-2 min-h-[42px]"
             >
-              <span>Explore Public View</span>
+              <span>View Privacy Policy</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </Link>
           </div>
