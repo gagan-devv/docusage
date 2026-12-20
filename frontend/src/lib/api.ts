@@ -24,8 +24,59 @@ const ACTIVE_ORG_STORAGE_KEY = "docusage_active_org_id";
 type TokenGetter = () => Promise<string | null>;
 let authTokenGetter: TokenGetter | null = null;
 
+const AUTH_READY_TIMEOUT_MS =
+  typeof process !== "undefined" && process.env.NODE_ENV === "test" ? 150 : 4000;
+
+let authReadyResolved = false;
+let resolveAuthReady: (() => void) | null = null;
+let authReadyPromise: Promise<void> = createAuthReadyPromise();
+
+function createAuthReadyPromise(): Promise<void> {
+  authReadyResolved = false;
+  return new Promise<void>((resolve) => {
+    resolveAuthReady = () => {
+      authReadyResolved = true;
+      resolve();
+    };
+  });
+}
+
+export function resetAuthTokenReadiness(): void {
+  authTokenGetter = null;
+  if (authReadyResolved) {
+    authReadyPromise = createAuthReadyPromise();
+  }
+}
+
 export function setAuthTokenGetter(getter: TokenGetter | null): void {
   authTokenGetter = getter;
+  if (getter) {
+    resolveAuthReady?.();
+  } else {
+    resetAuthTokenReadiness();
+  }
+}
+
+async function waitForAuthReady(): Promise<void> {
+  if (typeof window === "undefined" || authReadyResolved) {
+    return;
+  }
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      authReadyPromise,
+      new Promise<void>((resolve) => {
+        timerId = setTimeout(() => {
+          resolveAuthReady?.();
+          resolve();
+        }, AUTH_READY_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    if (timerId !== undefined) {
+      clearTimeout(timerId);
+    }
+  }
 }
 
 export function getActiveOrgId(): string | null {
@@ -43,6 +94,7 @@ export function setActiveOrgId(orgId: string | null): void {
 }
 
 async function getRequestHeaders(): Promise<Record<string, string>> {
+  await waitForAuthReady();
   const headers: Record<string, string> = {};
   if (authTokenGetter) {
     try {

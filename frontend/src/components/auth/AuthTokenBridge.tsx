@@ -1,10 +1,22 @@
 "use client";
 
+import { useEffect } from "react";
 import { useAuth } from "@clerk/nextjs";
-import { setAuthTokenGetter } from "@/lib/api";
+import { resetAuthTokenReadiness, setAuthTokenGetter } from "@/lib/api";
 
 export function AuthTokenBridge() {
-  const { getToken } = useAuth();
-  setAuthTokenGetter(() => getToken());
+  const { getToken, isLoaded } = useAuth();
+
+  useEffect(() => {
+    if (!isLoaded) {
+      resetAuthTokenReadiness();
+      return;
+    }
+    setAuthTokenGetter(() => getToken());
+    return () => {
+      setAuthTokenGetter(null);
+    };
+  }, [isLoaded, getToken]);
+
   return null;
 }
