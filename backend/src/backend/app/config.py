@@ -1,5 +1,7 @@
+from urllib.parse import quote_plus
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 
 class Settings(BaseSettings):
     db_user: str = Field(default="docusage", validation_alias="POSTGRES_USER")
@@ -7,12 +9,13 @@ class Settings(BaseSettings):
     db_host: str = "localhost"
     db_port: int = 5432
     db_name: str = Field(default="docusage", validation_alias="POSTGRES_DB")
-    redis_host: str = "localhost"
-    redis_port: int = 6379
+    redis_host: str = Field(default="localhost", validation_alias="REDIS_HOST")
+    redis_port: int = Field(default=6379, validation_alias="REDIS_PORT")
+    redis_password: str = Field(default="", validation_alias="REDIS_PASSWORD")
     hf_token: str = ""
     hf_model_name: str = Field(default="meta-llama/Llama-3.1-8B-Instruct", validation_alias="HF_MODEL_NAME")
-    celery_broker_url: str = "redis://localhost:6379/0"
-    celery_result_backend: str = "redis://localhost:6379/0"
+    celery_broker_url: str = Field(default="", validation_alias="CELERY_BROKER_URL")
+    celery_result_backend: str = Field(default="", validation_alias="CELERY_RESULT_BACKEND")
     mlflow_tracking_uri: str = Field(default="http://localhost:5000", validation_alias="MLFLOW_TRACKING_URI")
     mlflow_experiment_name: str = Field(default="docusage-contract-analysis", validation_alias="MLFLOW_EXPERIMENT_NAME")
     mlflow_enabled: bool = Field(default=True, validation_alias="MLFLOW_ENABLED")
@@ -54,5 +57,19 @@ class Settings(BaseSettings):
         case_sensitive=False,
         extra="ignore"
     )
+
+    def build_redis_url(self, db: int = 0) -> str:
+        """Build a Redis connection URL using configured host, port, and optional password."""
+        if self.redis_password:
+            return f"redis://:{quote_plus(self.redis_password)}@{self.redis_host}:{self.redis_port}/{db}"
+        return f"redis://{self.redis_host}:{self.redis_port}/{db}"
+
+    @model_validator(mode="after")
+    def _populate_celery_urls(self) -> "Settings":
+        if not self.celery_broker_url:
+            self.celery_broker_url = self.build_redis_url(db=0)
+        if not self.celery_result_backend:
+            self.celery_result_backend = self.build_redis_url(db=0)
+        return self
 
 settings = Settings()

@@ -173,7 +173,10 @@ def ingest_contract_task(contract_id: Any, file_path: str) -> int:
     return ingest_contract_with_parents(contract_id, file_path)
 
 
-@celery_app.task(name="src.backend.worker.tasks.migrate_local_contracts_task")
+@celery_app.task(
+    name="src.backend.worker.tasks.migrate_local_contracts_task",
+    ignore_result=True,
+)
 def migrate_local_contracts_task() -> dict[str, Any]:
     """Periodic task that moves locally stored fallback contracts to R2 when healthy."""
     if not settings.r2_auto_migrate_enabled:
@@ -183,7 +186,12 @@ def migrate_local_contracts_task() -> dict[str, Any]:
     try:
         import redis
 
-        redis_client = redis.Redis(host=settings.redis_host, port=settings.redis_port, db=0)
+        redis_client = redis.Redis(
+            host=settings.redis_host,
+            port=settings.redis_port,
+            password=settings.redis_password or None,
+            db=0,
+        )
         lock = redis_client.lock("docusage:r2_migration_lock", timeout=240, blocking=False)
         if not lock.acquire(blocking=False):
             return {"status": "locked"}
