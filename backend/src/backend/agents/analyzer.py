@@ -8,6 +8,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 
 from src.backend.agents.checkpointer import CheckpointStoreError
+from src.backend.app.config import settings
 from src.backend.app.services.crag import (
     CRAGFinding,
     execute_crag_audit_pipeline,
@@ -192,6 +193,15 @@ async def retriever_node(state: ContractAnalysisState) -> Dict[str, Any]:
 
     retrieved_texts: Dict[str, List[str]] = {}
     candidate_chunks: Dict[str, List[Dict[str, Any]]] = {}
+
+    if settings.enable_multi_vector and contract_id:
+        # Multi-vector retrieval runs inside execute_crag_audit_pipeline; skip duplicate single-vector pass.
+        return {
+            "rules": rules,
+            "retrieved_clauses": retrieved_texts,
+            "candidate_chunks": candidate_chunks,
+            "status": "retrieved",
+        }
 
     for rule in rules:
         r_name = rule.get("name", "rule")
