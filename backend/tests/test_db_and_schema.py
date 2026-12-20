@@ -74,7 +74,8 @@ def test_pgvector_register_vector_called_on_checkout(monkeypatch):
 
     conn = db_module.get_db_connection()
 
-    assert conn is fake_conn
+    assert isinstance(conn, db_module.CircuitBreakerConnection)
+    assert conn._conn is fake_conn
     mock_register.assert_called_once_with(fake_conn)
 
 
@@ -97,7 +98,8 @@ def test_get_db_connection_discards_stale_ssl_connection_and_retries(monkeypatch
 
     conn = db_module.get_db_connection()
 
-    assert conn is fresh_conn
+    assert isinstance(conn, db_module.CircuitBreakerConnection)
+    assert conn._conn is fresh_conn
     fake_pool.putconn.assert_called_once_with(stale_conn, close=True)
     assert fake_pool.getconn.call_count == 2
 

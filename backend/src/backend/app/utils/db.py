@@ -147,7 +147,7 @@ def release_db_connection(conn) -> None:
     if connection_pool is None or conn is None:
         return
 
-    raw_conn = getattr(conn, "_conn", conn)
+    raw_conn = conn._conn if isinstance(conn, CircuitBreakerConnection) else conn
 
     if getattr(raw_conn, "closed", 0):
         try:
