@@ -142,7 +142,7 @@ docusage/
 │   │   └── worker/
 │   │       ├── celery_app.py      # Celery broker & result backend initialization
 │   │       └── tasks.py           # Ingestion tasks (chunking, embeddings, path checks)
-│   └── tests/                     # 127 Pytest tests (unit, property, CRAG, SSRF, RBAC, checkpointer)
+│   └── tests/                     # 154 Pytest tests (unit, property, CRAG, SSRF, RBAC, checkpointer)
 │
 ├── frontend/                      # Next.js 16 (App Router) TypeScript Client
 │   ├── Dockerfile                 # Production Next.js multi-stage container
@@ -153,7 +153,7 @@ docusage/
 │   │   ├── components/            # Reviewer, DecisionDock, AccessGrantModal, SettingsModal
 │   │   ├── lib/                   # Typed API client (api.ts) & helpers
 │   │   └── types/                 # TypeScript data contracts
-│   └── tests/                     # 29 Vitest unit/flow tests across 10 suites
+│   └── tests/                     # 33 Vitest unit/flow tests across 12 suites
 │
 ├── scripts/
 │   ├── setup_db.sql               # PostgreSQL pgvector schema, roles, members, grants, seed
@@ -358,7 +358,7 @@ All requests modifying or accessing documents, policies, and settings require an
 The codebase maintains comprehensive test suites covering unit logic, property-based invariants, security guards, and frontend workflows:
 
 ```bash
-# 1. Run all deterministic offline backend test suites (127 tests)
+# 1. Run all deterministic offline backend test suites (154 tests)
 pytest -c pytest.ini -m "not integration" -q
 
 # 2. Run property-based invariant suites (Hypothesis)
@@ -370,7 +370,7 @@ uv run pytest backend/tests/test_security_and_settings.py -v
 # 4. Run export resilience suite (ReportLab XML injection)
 uv run pytest backend/tests/test_export.py -v
 
-# 5. Run frontend Vitest test suites (29 tests across 10 suites)
+# 5. Run frontend Vitest test suites (33 tests across 12 suites)
 cd frontend && npm test -- --run
 
 # 6. Run frontend TypeScript check & Next.js production build verification

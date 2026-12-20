@@ -35,7 +35,7 @@ def test_single_retrieval_per_rule_when_enable_multi_vector_is_true():
         }
     ]
 
-    async def fake_grade(rule, chunks):
+    async def fake_grade(rule, chunks, org_id=None):
         return CRAGEvaluationResult(
             rule_name=rule["name"],
             retrieval_grade="CORRECT",
@@ -43,7 +43,7 @@ def test_single_retrieval_per_rule_when_enable_multi_vector_is_true():
             relevant_chunk_indices=[0],
         )
 
-    async def fake_audit(rule, chunks, eval_result, contract_metadata=None):
+    async def fake_audit(rule, chunks, eval_result, contract_metadata=None, org_id=None):
         return CRAGFinding(
             rule_name=rule["name"],
             status="SATISFIED",
@@ -83,7 +83,7 @@ def test_single_retrieval_per_rule_when_enable_multi_vector_is_false():
 
     mock_mv = AsyncMock()
 
-    async def fake_grade(rule, chunks):
+    async def fake_grade(rule, chunks, org_id=None):
         return CRAGEvaluationResult(
             rule_name=rule["name"],
             retrieval_grade="CORRECT",
@@ -91,7 +91,7 @@ def test_single_retrieval_per_rule_when_enable_multi_vector_is_false():
             relevant_chunk_indices=[0],
         )
 
-    async def fake_audit(rule, chunks, eval_result, contract_metadata=None):
+    async def fake_audit(rule, chunks, eval_result, contract_metadata=None, org_id=None):
         return CRAGFinding(
             rule_name=rule["name"],
             status="SATISFIED",

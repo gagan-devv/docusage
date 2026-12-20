@@ -30,7 +30,7 @@ docusage/
 │   │   └── worker/
 │   │       ├── celery_app.py      # Celery broker, acks_late & task time limits
 │   │       └── tasks.py           # Idempotent ingestion tasks (chunking, embeddings, realpath checks)
-│   └── tests/                     # 127 offline deterministic Pytest tests (unit, property, CRAG, SSRF, RBAC, checkpointer)
+│   └── tests/                     # 154 offline deterministic Pytest tests (unit, property, CRAG, SSRF, RBAC, checkpointer)
 │
 ├── frontend/                      # Next.js 16 (App Router) TypeScript Client
 │   ├── Dockerfile                 # Multi-stage production container build
@@ -41,7 +41,7 @@ docusage/
 │   │   ├── components/            # Reviewer, DecisionDock, AccessGrantModal, SettingsModal
 │   │   ├── lib/                   # Typed API client (api.ts with Clerk token getter & X-Org-Id)
 │   │   └── types/                 # TypeScript interfaces
-│   └── tests/                     # 29 Vitest unit/flow tests across 10 suites + FakeHttpRouter
+│   └── tests/                     # 33 Vitest unit/flow tests across 12 suites + FakeHttpRouter
 │
 ├── scripts/
 │   ├── setup_db.sql               # PostgreSQL pgvector schema, roles, members, grants, seed
