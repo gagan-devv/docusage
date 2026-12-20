@@ -183,9 +183,10 @@ class HFInferenceService:
             api_key = active_setting.get("api_key") or _get_active_decrypted_api_key()
             if not api_key:
                 raise LLMUnavailableError("Gemini API key is not configured.")
+            normalized_model = re.sub(r"^(?:models/)+", "", (model or "").strip())
             url = (
                 f"https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{model}:generateContent"
+                f"{normalized_model}:generateContent"
             )
             async with httpx.AsyncClient(timeout=30.0) as client:
                 resp = await client.post(

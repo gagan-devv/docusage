@@ -8,8 +8,25 @@ import httpx
 from pydantic import BaseModel, Field
 from src.backend.app.config import settings
 from src.backend.app.services.llm import hf_service
+from src.backend.app.services.provider_manager import get_active_setting
 
 logger = logging.getLogger("docusage.crag")
+
+GEMINI_AUDIT_MODEL = "gemini-3.8-flash"
+GEMINI_CHEAP_MODEL = "gemini-3.1-flash-lite"
+
+
+async def _resolve_pass_model(gemini_model: str) -> Optional[str]:
+    """Return the Gemini tier model when active provider is 'gemini', else None."""
+    try:
+        active_setting = await get_active_setting()
+    except Exception as exc:
+        logger.debug("Failed to load active provider setting in crag: %s", exc)
+        return None
+    provider = str((active_setting or {}).get("provider") or "").strip().lower()
+    if provider == "gemini":
+        return gemini_model
+    return None
 
 
 class CRAGGradingError(Exception):
@@ -268,9 +285,11 @@ RETRIEVED DOCUMENT CHUNKS:
 Grade the retrieval quality of these chunks for this rule."""
 
     try:
+        target_model = await _resolve_pass_model(GEMINI_CHEAP_MODEL)
         raw_res = await hf_service.generate_json(
             system_prompt=GRADER_SYSTEM_PROMPT,
-            user_prompt=user_prompt
+            user_prompt=user_prompt,
+            model=target_model,
         )
         if not isinstance(raw_res, dict):
             raise CRAGGradingError("CRAG grader returned non-dict response")
@@ -488,9 +507,11 @@ VERIFIED CONTRACT CHUNKS:
 Audit this covenant against the verified chunks."""
 
     try:
+        target_model = await _resolve_pass_model(GEMINI_AUDIT_MODEL)
         raw_res = await hf_service.generate_json(
             system_prompt=AUDITOR_SYSTEM_PROMPT,
-            user_prompt=user_prompt
+            user_prompt=user_prompt,
+            model=target_model,
         )
         if not isinstance(raw_res, dict):
             raise CRAGAuditError("Auditor returned non-dict response")
@@ -659,9 +680,11 @@ async def classify_contract_type(
     sys_prompt = CLASSIFIER_SYSTEM_PROMPT.replace("{policies_text}", policies_text)
 
     try:
+        target_model = await _resolve_pass_model(GEMINI_CHEAP_MODEL)
         res = await hf_service.generate_json(
             system_prompt=sys_prompt,
-            user_prompt=user_prompt
+            user_prompt=user_prompt,
+            model=target_model,
         )
         if not isinstance(res, dict):
             raise PolicyClassificationError("Classifier returned non-dict response")
@@ -699,9 +722,11 @@ async def refine_findings_with_feedback(
     )
 
     try:
+        target_model = await _resolve_pass_model(GEMINI_AUDIT_MODEL)
         res = await hf_service.generate_json(
             system_prompt=REFINEMENT_SYSTEM_PROMPT,
-            user_prompt=user_prompt
+            user_prompt=user_prompt,
+            model=target_model,
         )
         if not isinstance(res, dict):
             raise RefinementError("Refinement LLM returned non-dict response")

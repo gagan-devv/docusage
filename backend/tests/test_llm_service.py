@@ -229,3 +229,210 @@ async def test_llm_uses_active_user_setting_provider(monkeypatch):
     assert len(captured_requests) == 1
     assert captured_requests[0]["url"] == "http://ollama.internal:11434/api/chat"
     assert captured_requests[0]["json"]["model"] == "llama3.2"
+
+
+def test_supported_providers_gemini_uses_bare_model_ids():
+    from src.backend.app.services.provider_manager import SUPPORTED_PROVIDERS
+
+    gemini = next(p for p in SUPPORTED_PROVIDERS if p["id"] == "gemini")
+    assert "gemini-3.8-flash" in gemini["llm_models"]
+    assert "gemini-3.1-flash-lite" in gemini["llm_models"]
+    assert "gemini-embedding-001" in gemini["embedding_models"]
+    for model_id in gemini["llm_models"] + gemini["embedding_models"]:
+        assert not model_id.startswith("models/"), f"Unexpected models/ prefix in {model_id}"
+
+
+@pytest.mark.asyncio
+async def test_gemini_url_strips_models_prefix_and_avoids_doubled_path(monkeypatch):
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    service = HFInferenceService(token="")
+    captured_urls = []
+
+    class FakeResponse:
+        status_code = 200
+        text = "{}"
+
+        def json(self):
+            return {
+                "candidates": [
+                    {"content": {"parts": [{"text": '{"status": "SATISFIED"}'}]}}
+                ]
+            }
+
+        def raise_for_status(self):
+            return None
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            captured_urls.append(url)
+            return FakeResponse()
+
+    with (
+        patch(
+            "src.backend.app.services.llm.get_active_setting",
+            new_callable=AsyncMock,
+            return_value={
+                "provider": "gemini",
+                "selected_llm": "models/gemini-3.8-flash",
+                "has_api_key": True,
+                "ollama_base_url": "http://localhost:11434",
+            },
+        ),
+        patch(
+            "src.backend.app.services.llm._get_active_decrypted_api_key",
+            return_value="gem-test-key",
+        ),
+        patch("src.backend.app.services.llm.httpx.AsyncClient", FakeAsyncClient),
+    ):
+        res_from_prefixed = await service.generate_json(
+            system_prompt="Audit",
+            user_prompt="Clause",
+        )
+        res_from_double_prefixed = await service.generate_json(
+            system_prompt="Grade",
+            user_prompt="Chunk",
+            model="models/models/gemini-3.1-flash-lite",
+        )
+
+    assert res_from_prefixed == {"status": "SATISFIED"}
+    assert res_from_double_prefixed == {"status": "SATISFIED"}
+    assert captured_urls == [
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent",
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
+    ]
+    for url in captured_urls:
+        assert "/models/models/" not in url
+
+
+@pytest.mark.asyncio
+async def test_crag_selects_gemini_tier_models_and_preserves_other_providers():
+    from src.backend.app.services.crag import (
+        CRAGEvaluationResult,
+        CRAGFinding,
+        audit_covenant_crag,
+        classify_contract_type,
+        grade_retrieval_quality,
+        refine_findings_with_feedback,
+    )
+
+    chunks = [{"id": 1, "text": "Liability is capped at 12 months of fees.", "section_header": "8.1"}]
+    rule = {"name": "Liability Cap", "query": "liability cap", "threshold": 0.5}
+    good_eval = CRAGEvaluationResult(
+        rule_name="Liability Cap",
+        retrieval_grade="CORRECT",
+        confidence=0.95,
+        relevant_chunk_indices=[0],
+        reasoning="Found",
+    )
+    policies = [{"id": 1, "name": "MSA Policy", "rules": [rule]}]
+    findings = [
+        CRAGFinding(
+            rule_name="Liability Cap",
+            status="DEVIATION",
+            confidence_score=0.85,
+            retrieval_grade="CORRECT",
+            citations=[],
+            rationale="Cap is lower than standard.",
+        )
+    ]
+
+    responses = [
+        {
+            "retrieval_grade": "CORRECT",
+            "confidence": 0.9,
+            "relevant_chunk_indices": [0],
+            "reasoning": "Matched",
+        },
+        {
+            "document_type": "MSA",
+            "recommended_policy_id": 1,
+            "confidence": 0.92,
+            "summary": "MSA",
+        },
+        {
+            "status": "SATISFIED",
+            "confidence_score": 0.9,
+            "citations": [
+                {
+                    "chunk_id": 1,
+                    "chunk_index": 0,
+                    "exact_quote": "Liability is capped at 12 months of fees.",
+                    "section_reference": "8.1",
+                    "relevance_score": 0.95,
+                }
+            ],
+            "rationale": "Compliant",
+            "suggested_redline": None,
+        },
+        {
+            "refined_findings": [
+                {
+                    "rule_name": "Liability Cap",
+                    "status": "WAIVED_BY_COUNSEL",
+                    "confidence_score": 0.95,
+                    "rationale": "Waived",
+                }
+            ],
+            "recalculated_risk_score": 0.1,
+            "counsel_notes": "Waived",
+        },
+    ]
+
+    # 1. Gemini provider uses cheap lite model for grading/classification and 3.8-flash for audit/refinement
+    with (
+        patch(
+            "src.backend.app.services.crag.get_active_setting",
+            new_callable=AsyncMock,
+            return_value={"provider": "gemini", "selected_llm": "gemini-3.8-flash"},
+        ),
+        patch("src.backend.app.services.crag._grade_with_jev", new_callable=AsyncMock, return_value=None),
+        patch(
+            "src.backend.app.services.crag.hf_service.generate_json",
+            new_callable=AsyncMock,
+            side_effect=list(responses),
+        ) as mock_gen,
+    ):
+        await grade_retrieval_quality(rule, chunks)
+        await classify_contract_type("Master Services Agreement", policies)
+        await audit_covenant_crag(rule, chunks, good_eval)
+        await refine_findings_with_feedback("Waive Liability Cap", findings, "MSA.pdf")
+
+        called_models = [call.kwargs.get("model") for call in mock_gen.call_args_list]
+        assert called_models == [
+            "gemini-3.1-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3.8-flash",
+            "gemini-3.8-flash",
+        ]
+
+    # 2. Non-gemini provider (e.g. openai / local) passes model=None to preserve default behavior
+    for non_gemini_provider in ("openai", "local"):
+        with (
+            patch(
+                "src.backend.app.services.crag.get_active_setting",
+                new_callable=AsyncMock,
+                return_value={"provider": non_gemini_provider, "selected_llm": "gpt-4o"},
+            ),
+            patch("src.backend.app.services.crag._grade_with_jev", new_callable=AsyncMock, return_value=None),
+            patch(
+                "src.backend.app.services.crag.hf_service.generate_json",
+                new_callable=AsyncMock,
+                side_effect=list(responses),
+            ) as mock_gen,
+        ):
+            await grade_retrieval_quality(rule, chunks)
+            await classify_contract_type("Master Services Agreement", policies)
+            await audit_covenant_crag(rule, chunks, good_eval)
+            await refine_findings_with_feedback("Waive Liability Cap", findings, "MSA.pdf")
+
+            called_models = [call.kwargs.get("model") for call in mock_gen.call_args_list]
+            assert called_models == [None, None, None, None]

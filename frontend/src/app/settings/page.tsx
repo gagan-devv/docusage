@@ -73,11 +73,11 @@ export default function SettingsPage() {
   useEffect(() => {
     const currentProv = providers.find((p) => p.id === selectedProviderId);
     if (currentProv) {
-      if (!currentProv.llm_models.includes(selectedLlm)) {
-        setSelectedLlm(currentProv.llm_models[0] || "");
+      if (!selectedLlm && currentProv.llm_models.length > 0) {
+        setSelectedLlm(currentProv.llm_models[0]);
       }
-      if (!currentProv.embedding_models.includes(selectedEmbedding)) {
-        setSelectedEmbedding(currentProv.embedding_models[0] || "");
+      if (!selectedEmbedding && currentProv.embedding_models.length > 0) {
+        setSelectedEmbedding(currentProv.embedding_models[0]);
       }
     }
   }, [selectedProviderId, providers]);
@@ -104,6 +104,16 @@ export default function SettingsPage() {
   };
 
   const currentProvider = providers.find((p) => p.id === selectedProviderId);
+  const llmOptions = currentProvider
+    ? selectedLlm && !currentProvider.llm_models.includes(selectedLlm)
+      ? [selectedLlm, ...currentProvider.llm_models]
+      : currentProvider.llm_models
+    : [];
+  const embeddingOptions = currentProvider
+    ? selectedEmbedding && !currentProvider.embedding_models.includes(selectedEmbedding)
+      ? [selectedEmbedding, ...currentProvider.embedding_models]
+      : currentProvider.embedding_models
+    : [];
 
   return (
     <div className="min-h-screen flex flex-col bg-canvas text-foreground transition-colors duration-150">
@@ -231,7 +241,7 @@ export default function SettingsPage() {
                     onChange={(e) => setSelectedLlm(e.target.value)}
                     className="w-full bg-surface-secondary border border-border rounded-xl px-3.5 py-2 text-xs text-foreground focus:outline-none focus:border-border-highlight font-mono"
                   >
-                    {currentProvider.llm_models.map((m) => (
+                    {llmOptions.map((m) => (
                       <option key={m} value={m} className="bg-surface text-foreground">
                         {m}
                       </option>
@@ -248,7 +258,7 @@ export default function SettingsPage() {
                     onChange={(e) => setSelectedEmbedding(e.target.value)}
                     className="w-full bg-surface-secondary border border-border rounded-xl px-3.5 py-2 text-xs text-foreground focus:outline-none focus:border-border-highlight font-mono"
                   >
-                    {currentProvider.embedding_models.map((m) => (
+                    {embeddingOptions.map((m) => (
                       <option key={m} value={m} className="bg-surface text-foreground">
                         {m}
                       </option>

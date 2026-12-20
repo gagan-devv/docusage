@@ -62,7 +62,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
       setOllamaConnected(res.connected);
       setOllamaModels(res.models || []);
       if (res.models && res.models.length > 0 && selectedProviderId === "ollama") {
-        if (!selectedLlm || !res.models.some(m => m.name === selectedLlm)) {
+        if (!selectedLlm) {
           setSelectedLlm(res.models[0].name);
         }
       }
@@ -86,19 +86,36 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
     } else {
       const currentProv = providers.find((p) => p.id === selectedProviderId);
       if (currentProv) {
-        if (!currentProv.llm_models.includes(selectedLlm)) {
-          setSelectedLlm(currentProv.llm_models[0] || "");
+        if (!selectedLlm && currentProv.llm_models.length > 0) {
+          setSelectedLlm(currentProv.llm_models[0]);
         }
-        if (!currentProv.embedding_models.includes(selectedEmbedding)) {
-          setSelectedEmbedding(currentProv.embedding_models[0] || "");
+        if (!selectedEmbedding && currentProv.embedding_models.length > 0) {
+          setSelectedEmbedding(currentProv.embedding_models[0]);
         }
       }
     }
-  }, [selectedProviderId]);
+  }, [selectedProviderId, providers]);
 
   if (!isOpen) return null;
 
   const currentProvider = providers.find((p) => p.id === selectedProviderId);
+  const baseLlmOptions =
+    selectedProviderId === "ollama" && ollamaModels.length > 0
+      ? ollamaModels.map((m) => m.name)
+      : currentProvider?.llm_models || [];
+  const llmOptions =
+    selectedLlm && !baseLlmOptions.includes(selectedLlm)
+      ? [selectedLlm, ...baseLlmOptions]
+      : baseLlmOptions;
+
+  const baseEmbeddingOptions =
+    selectedProviderId === "ollama" && ollamaModels.length > 0
+      ? ollamaModels.map((m) => m.name)
+      : currentProvider?.embedding_models || [];
+  const embeddingOptions =
+    selectedEmbedding && !baseEmbeddingOptions.includes(selectedEmbedding)
+      ? [selectedEmbedding, ...baseEmbeddingOptions]
+      : baseEmbeddingOptions;
 
   const handleSave = async () => {
     setIsSaving(true);
@@ -170,7 +187,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
             <label className="block text-foreground-muted font-medium">Select Model Provider</label>
             <select
               value={selectedProviderId}
-              onChange={(e) => setSelectedProviderId(e.target.value)}
+              onChange={(e) => {
+                const nextProviderId = e.target.value;
+                setSelectedProviderId(nextProviderId);
+                const nextProv = providers.find((prov) => prov.id === nextProviderId);
+                if (nextProv) {
+                  setSelectedLlm(nextProv.llm_models[0] || "");
+                  setSelectedEmbedding(nextProv.embedding_models[0] || "");
+                }
+              }}
               className="w-full bg-surface-raised border border-border rounded-lg px-3 py-2 text-foreground focus:outline-none focus:border-primary/50 font-sans"
             >
               {providers.map((p) => (
@@ -190,17 +215,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
                 onChange={(e) => setSelectedLlm(e.target.value)}
                 className="w-full bg-surface-raised border border-border rounded-lg px-3 py-2 text-foreground focus:outline-none focus:border-primary/50 font-mono"
               >
-                {selectedProviderId === "ollama" && ollamaModels.length > 0
-                  ? ollamaModels.map((m) => (
-                      <option key={m.name} value={m.name}>
-                        {m.name}
-                      </option>
-                    ))
-                  : currentProvider?.llm_models.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
+                {llmOptions.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
               </select>
             </div>
 
@@ -212,17 +231,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
                 onChange={(e) => setSelectedEmbedding(e.target.value)}
                 className="w-full bg-surface-raised border border-border rounded-lg px-3 py-2 text-foreground focus:outline-none focus:border-primary/50 font-mono"
               >
-                {selectedProviderId === "ollama" && ollamaModels.length > 0
-                  ? ollamaModels.map((m) => (
-                      <option key={m.name} value={m.name}>
-                        {m.name}
-                      </option>
-                    ))
-                  : currentProvider?.embedding_models.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
+                {embeddingOptions.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
               </select>
             </div>
           </div>
