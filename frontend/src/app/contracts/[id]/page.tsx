@@ -15,6 +15,14 @@ import { IngestionStatusBadge } from "@/components/contracts/ContractTable";
 
 type ReviewerViewTab = "document" | "inspector";
 
+const EXPORT_READY_STATUSES = new Set([
+  "APPROVED_BY_LEGAL",
+  "REJECTED_BY_LEGAL",
+  "AUTO_COMPLETED",
+  "PAUSED_AT_HUMAN_REVIEW",
+  "AWAITING_HUMAN_DECISION",
+]);
+
 function normalizeSessionState(session: AnalysisSession): GraphState {
   const state = session.state;
   return {
@@ -87,8 +95,23 @@ export default function ContractReviewPage() {
   const [mobileTab, setMobileTab] = useState<ReviewerViewTab>("document");
   const [retryingIngestion, setRetryingIngestion] = useState(false);
 
+  const isIngestionComplete = contract?.ingestion_status?.toLowerCase() === "completed";
+  const hasExportableAuditResult =
+    Boolean(graphState) &&
+    !graphState?.failure_reason &&
+    !graphState?.error &&
+    (EXPORT_READY_STATUSES.has(graphState!.status) || awaitingHumanDecision);
+  const isExportDisabled =
+    selectedPolicyId === null || !isIngestionComplete || !hasExportableAuditResult;
+  const exportDisabledReason =
+    selectedPolicyId === null
+      ? "Select a policy to export audit results"
+      : !isIngestionComplete
+      ? `Export unavailable while contract ingestion is ${contract?.ingestion_status || "in progress"}`
+      : "Export available once the compliance audit has completed or is awaiting review";
+
   const handleExportPdf = async () => {
-    if (selectedPolicyId === null) return;
+    if (isExportDisabled || selectedPolicyId === null) return;
     try {
       setNotice({ msg: "Generating PDF Compliance Certificate...", type: "info" });
       const blob = await api.downloadExportPdf(contractId, selectedPolicyId);
@@ -102,12 +125,12 @@ export default function ContractReviewPage() {
       window.URL.revokeObjectURL(url);
       setNotice({ msg: "PDF Compliance Certificate downloaded!", type: "success" });
     } catch (err: any) {
-      setNotice({ msg: err.message || "Failed to export PDF", type: "error" });
+      setNotice({ msg: err?.message || "Failed to export PDF", type: "error" });
     }
   };
 
   const handleExportJson = async () => {
-    if (selectedPolicyId === null) return;
+    if (isExportDisabled || selectedPolicyId === null) return;
     try {
       const data = await api.getAuditJson(contractId, selectedPolicyId);
       const jsonStr = JSON.stringify(data, null, 2);
@@ -122,7 +145,7 @@ export default function ContractReviewPage() {
       window.URL.revokeObjectURL(url);
       setNotice({ msg: "JSON Audit Payload downloaded!", type: "success" });
     } catch (err: any) {
-      setNotice({ msg: err.message || "Failed to export JSON", type: "error" });
+      setNotice({ msg: err?.message || "Failed to export JSON", type: "error" });
     }
   };
 
@@ -490,9 +513,9 @@ export default function ContractReviewPage() {
           <button
             type="button"
             onClick={handleExportPdf}
-            disabled={selectedPolicyId === null}
+            disabled={isExportDisabled}
             className="flex items-center space-x-1 px-2.5 py-1 min-h-[30px] rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 disabled:opacity-50 disabled:cursor-not-allowed text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 transition-colors font-mono text-[11px]"
-            title="Download PDF Compliance Certificate"
+            title={isExportDisabled ? exportDisabledReason : "Download PDF Compliance Certificate"}
           >
             <Download className="w-3.5 h-3.5 text-emerald-500" />
             <span>PDF</span>
@@ -501,9 +524,9 @@ export default function ContractReviewPage() {
           <button
             type="button"
             onClick={handleExportJson}
-            disabled={selectedPolicyId === null}
+            disabled={isExportDisabled}
             className="flex items-center space-x-1 px-2.5 py-1 min-h-[30px] rounded-lg bg-surface-secondary hover:bg-surface-tertiary disabled:opacity-50 disabled:cursor-not-allowed text-foreground border border-border transition-colors font-mono text-[11px]"
-            title="Download JSON Audit Findings"
+            title={isExportDisabled ? exportDisabledReason : "Download JSON Audit Findings"}
           >
             <FileCode className="w-3.5 h-3.5 text-amber-500" />
             <span>JSON</span>
