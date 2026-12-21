@@ -14,30 +14,9 @@ interface ContractOption {
   file_path: string;
 }
 
-const DEFAULT_CONTRACTS: ContractOption[] = [
-  {
-    id: "msa-contract-1",
-    name: "Master Services Agreement",
-    context: "Vendor Enterprise MSA",
-    file_path: "agreements/vendor_msa_2026.pdf",
-  },
-  {
-    id: "nda-contract-2",
-    name: "Mutual Non-Disclosure Agreement",
-    context: "Confidentiality & IP Protection",
-    file_path: "agreements/mutual_nda_bilateral.pdf",
-  },
-  {
-    id: "sla-contract-3",
-    name: "Cloud Service Level Agreement",
-    context: "High-Availability SaaS SLA",
-    file_path: "agreements/cloud_sla_guarantee.pdf",
-  },
-];
-
 export default function EvalsPage() {
-  const [contractOptions, setContractOptions] = useState<ContractOption[]>(DEFAULT_CONTRACTS);
-  const [selectedContract, setSelectedContract] = useState<ContractOption>(DEFAULT_CONTRACTS[0]);
+  const [contractOptions, setContractOptions] = useState<ContractOption[]>([]);
+  const [selectedContract, setSelectedContract] = useState<ContractOption | null>(null);
   const [evals, setEvals] = useState<EvalItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
@@ -71,9 +50,14 @@ export default function EvalsPage() {
           });
           setContractOptions(formatted);
           setSelectedContract(formatted[0]);
+        } else {
+          setContractOptions([]);
+          setSelectedContract(null);
+          setIsLoading(false);
         }
       } catch (err) {
-        console.warn("Could not fetch database contracts, using standard presets:", err);
+        console.warn("Could not fetch database contracts:", err);
+        setIsLoading(false);
       }
     };
     loadContracts();
@@ -138,7 +122,7 @@ export default function EvalsPage() {
 
           <div className="flex flex-wrap gap-2">
             {contractOptions.map((contract) => {
-              const isSelected = selectedContract.id === contract.id;
+              const isSelected = selectedContract?.id === contract.id;
               return (
                 <button
                   key={String(contract.id)}
@@ -174,10 +158,10 @@ export default function EvalsPage() {
               <FileText className="w-4 h-4 text-foreground-secondary shrink-0" />
               <div className="min-w-0">
                 <h3 className="text-xs font-semibold text-foreground truncate">
-                  Evaluation Log for {selectedContract.name}
+                  {selectedContract ? `Evaluation Log for ${selectedContract.name}` : "No contracts available yet"}
                 </h3>
                 <p className="text-[11px] text-foreground-secondary font-mono truncate">
-                  Context: {selectedContract.context}
+                  {selectedContract ? `Context: ${selectedContract.context}` : "Upload a contract to view evaluation metrics"}
                 </p>
               </div>
             </div>

@@ -6,7 +6,18 @@ import EvalsPage from "@/app/evals/page";
 vi.mock("@/lib/api", () => ({
   api: {
     getHealth: vi.fn().mockResolvedValue({ status: "healthy", service: "docusage" }),
-    listContracts: vi.fn().mockResolvedValue([]),
+    listContracts: vi.fn().mockResolvedValue([
+      {
+        id: "msa-contract-1",
+        name: "Master Services Agreement",
+        file_path: "agreements/vendor_msa_2026.pdf",
+      },
+      {
+        id: "nda-contract-2",
+        name: "Mutual Non-Disclosure Agreement",
+        file_path: "agreements/mutual_nda_bilateral.pdf",
+      },
+    ]),
     getContractEvals: vi.fn().mockImplementation(async (id) => [
       {
         id: 501,
@@ -43,8 +54,8 @@ describe("Evals & Metrics Workflow", () => {
   it("switches contract filter by name/context and reloads evaluation log", async () => {
     render(<EvalsPage />);
 
-    const buttonNda = screen.getByText("Mutual Non-Disclosure Agreement");
-    fireEvent.click(buttonNda);
+    const buttonsNda = await screen.findAllByText("Mutual Non-Disclosure Agreement");
+    fireEvent.click(buttonsNda[0]);
 
     await waitFor(() => {
       expect(screen.getByText("Evaluation Log for Mutual Non-Disclosure Agreement")).toBeInTheDocument();

@@ -15,7 +15,7 @@ services:
       QA_AUTH_BYPASS: ${QA_AUTH_BYPASS:-0}
       ENVIRONMENT: ${ENVIRONMENT:-development}
     volumes:
-      - ./data:/app/data
+      - contract-data:/app/data
       - ./backend/src:/app/src
     depends_on:
       postgres:
@@ -42,7 +42,7 @@ services:
       CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:-yourpassword}@redis:6379/0
       CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:-yourpassword}@redis:6379/0
     volumes:
-      - ./data:/app/data
+      - contract-data:/app/data
       - ./backend/src:/app/src
     depends_on:
       backend:
@@ -102,3 +102,4 @@ services:
 
 volumes:
   postgres-data:
+  contract-data:
