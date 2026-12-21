@@ -16,6 +16,7 @@ services:
       ENVIRONMENT: ${ENVIRONMENT:-development}
     volumes:
       - contract-data:/app/data
+      - hf-cache:/home/appuser/.cache/huggingface
       - ./backend/src:/app/src
     depends_on:
       postgres:
@@ -43,6 +44,7 @@ services:
       CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:-yourpassword}@redis:6379/0
     volumes:
       - contract-data:/app/data
+      - hf-cache:/home/appuser/.cache/huggingface
       - ./backend/src:/app/src
     depends_on:
       backend:
@@ -103,3 +105,4 @@ services:
 volumes:
   postgres-data:
   contract-data:
+  hf-cache:

@@ -263,3 +263,101 @@ def test_migrate_local_contracts_celery_task(monkeypatch):
         res = migrate_local_contracts_task()
     assert res["status"] == "ok"
     assert res["migrated"] == 2
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("r2_account_id", "your_cloudflare_account_id"),
+        ("r2_account_id", "<cloudflare_account_id>"),
+        ("r2_account_id", "your_account"),
+        ("r2_access_key_id", SecretStr("your_r2_access_key_id")),
+        ("r2_access_key_id", SecretStr("<access_key>")),
+        ("r2_secret_access_key", SecretStr("your_r2_secret_access_key")),
+        ("r2_secret_access_key", SecretStr("<secret_key>")),
+        ("r2_bucket_name", "<bucket_name>"),
+        ("r2_bucket_name", "your_bucket"),
+        ("r2_endpoint_url", "your_endpoint_url"),
+    ],
+)
+def test_is_r2_configured_rejects_placeholder_values(monkeypatch, field, value):
+    _configure_r2(monkeypatch, enabled=True, fallback=False)
+    monkeypatch.setattr(storage.settings, field, value)
+    if field != "r2_endpoint_url":
+        monkeypatch.setattr(storage.settings, "r2_endpoint_url", "")
+    else:
+        monkeypatch.setattr(storage.settings, "r2_account_id", "")
+    assert storage.is_r2_configured() is False
+
+
+def test_is_r2_configured_accepts_valid_credentials(monkeypatch):
+    _configure_r2(monkeypatch, enabled=True, fallback=False)
+    assert storage.is_r2_configured() is True
+
+
+def test_store_contract_file_local_oserror_raises_storage_error(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _configure_r2(monkeypatch, enabled=False, fallback=True)
+
+    src_file = tmp_path / "sample.pdf"
+    src_file.write_bytes(b"pdf-bytes")
+
+    with patch("src.backend.app.services.storage.os.makedirs", side_effect=PermissionError("Read-only fs")):
+        with pytest.raises(storage.StorageError, match="Failed to store contract locally"):
+            storage.store_contract_file("cid-perm", ".pdf", str(src_file))
+
+    with patch("src.backend.app.services.storage.shutil.copyfile", side_effect=OSError("No space left")):
+        with pytest.raises(storage.StorageError, match="Failed to store contract locally"):
+            storage.store_contract_file("cid-disk", ".pdf", str(src_file))
+
+
+def test_validate_r2_production_config_requires_r2_when_fallback_disabled(monkeypatch):
+    _configure_r2(monkeypatch, enabled=True, fallback=False)
+    monkeypatch.setattr(storage.settings, "environment", "production")
+    monkeypatch.setattr(storage.settings, "r2_account_id", "your_cloudflare_account_id")
+
+    with pytest.raises(storage.StorageError, match="not configured for production"):
+        storage.validate_r2_production_config()
+
+
+def test_unhandled_exception_returns_500_json_with_cors_headers(monkeypatch):
+    error_client = TestClient(app, raise_server_exceptions=False)
+    with patch("src.backend.app.main._check_postgres", side_effect=RuntimeError("unexpected db crash")):
+        resp = error_client.get(
+            "/health/ready",
+            headers={"Origin": "http://localhost:3000"},
+        )
+
+    assert resp.status_code == 500
+    assert resp.json() == {"detail": "Internal server error"}
+    assert resp.headers.get("access-control-allow-origin") == "http://localhost:3000"
+
+
+def test_readiness_check_includes_r2_storage_in_production(monkeypatch):
+    _configure_r2(monkeypatch, enabled=True, fallback=False)
+    monkeypatch.setattr(storage.settings, "environment", "production")
+
+    mock_client = MagicMock()
+    with patch("src.backend.app.main._check_postgres", return_value=True), \
+         patch("src.backend.app.main._check_redis", return_value=True), \
+         patch.object(storage, "get_r2_client", return_value=mock_client):
+        ok_resp = client.get("/health/ready")
+
+    assert ok_resp.status_code == 200
+    assert ok_resp.json() == {
+        "status": "ready",
+        "checks": {"postgres": "ok", "redis": "ok", "storage": "ok"},
+    }
+    mock_client.head_bucket.assert_called_once_with(Bucket="docusage-contracts")
+
+    mock_client.head_bucket.side_effect = ConnectionError("R2 unreachable")
+    with patch("src.backend.app.main._check_postgres", return_value=True), \
+         patch("src.backend.app.main._check_redis", return_value=True), \
+         patch.object(storage, "get_r2_client", return_value=mock_client):
+        err_resp = client.get("/health/ready")
+
+    assert err_resp.status_code == 503
+    assert err_resp.json() == {
+        "status": "unhealthy",
+        "checks": {"postgres": "ok", "redis": "ok", "storage": "error"},
+    }

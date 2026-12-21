@@ -22,6 +22,7 @@ from src.backend.app.routes.contracts import router as contracts_router
 from src.backend.app.routes.metrics import router as metrics_router
 from src.backend.app.routes.policies import router as policies_router
 from src.backend.app.services.circuit_breaker import CircuitOpenError
+from src.backend.app.services.storage import check_r2_health
 from src.backend.app.utils.db import close_db_pool, get_db_connection, init_db_pool, release_db_connection
 from src.backend.app.utils.logging import logger
 from src.backend.app.utils.metrics import http_requests_total
@@ -137,9 +138,23 @@ async def policy_not_found_handler(_request: Request, exc: PolicyNotFoundError):
         content={"detail": str(exc)},
     )
 
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    logger.exception(
+        "Unhandled exception on %s %s", request.method, request.url.path, exc_info=exc
+    )
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error"},
+    )
+
 class PrometheusMetricsMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            response = await unhandled_exception_handler(request, exc)
         try:
             route = request.scope.get("route")
             endpoint = route.path if route and hasattr(route, "path") else "unmatched"
@@ -193,7 +208,16 @@ async def readiness_check():
         "postgres": "ok" if pg_ok else "error",
         "redis": "ok" if redis_ok else "error",
     }
-    if not (pg_ok and redis_ok):
+    storage_required = (
+        settings.environment.strip().lower() == "production"
+        and settings.storage_backend.strip().lower() == "r2"
+        and not settings.r2_fallback_enabled
+    )
+    storage_ok = True
+    if storage_required:
+        storage_ok = check_r2_health()
+        checks["storage"] = "ok" if storage_ok else "error"
+    if not (pg_ok and redis_ok and storage_ok):
         return JSONResponse(
             status_code=503,
             content={"status": "unhealthy", "checks": checks},
