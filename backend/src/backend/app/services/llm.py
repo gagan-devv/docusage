@@ -9,9 +9,22 @@ import httpx
 from huggingface_hub import InferenceClient
 
 from src.backend.app.config import settings
+from src.backend.app.services.circuit_breaker import (
+    CircuitOpenError,
+    get_circuit_breaker,
+    is_rate_limit_exceeded_error,
+)
 from src.backend.app.services.provider_manager import (
     get_active_setting,
+    get_platform_api_key,
     is_safe_ollama_url,
+)
+from src.backend.app.services.rate_limiter import (
+    FundingMode,
+    RateLimitContext,
+    RateLimitExceededError,
+    rate_limiter,
+    resolve_funding_mode,
 )
 from src.backend.app.utils.db import get_db_connection, release_db_connection
 from src.backend.app.utils.security import decrypt_api_key
@@ -32,6 +45,10 @@ JSON_SYSTEM_SUFFIX = (
 
 class LLMUnavailableError(RuntimeError):
     """Raised when no LLM provider is configured or the provider is unreachable."""
+
+
+class ProviderNotConfiguredError(LLMUnavailableError):
+    """Raised when the active LLM provider is unconfigured or missing required credentials."""
 
 
 class LLMResponseError(RuntimeError):
@@ -83,7 +100,7 @@ class HFInferenceService:
 
     @property
     def client(self) -> Optional[InferenceClient]:
-        token = self.token or settings.hf_token or os.environ.get("HF_TOKEN", "")
+        token = self.token or get_platform_api_key("local")
         if self._client is None and token:
             try:
                 self._client = InferenceClient(token=token, timeout=30.0)
@@ -123,6 +140,20 @@ class HFInferenceService:
 
         raise LLMResponseError("Non-JSON response")
 
+    def _resolve_http_api_key(
+        self,
+        provider: str,
+        active_setting: Dict[str, Any],
+        org_id: Optional[str] = None,
+    ) -> str:
+        """Resolve workspace BYOK key or server-side platform env key for HTTP providers."""
+        api_key = str(active_setting.get("api_key") or "").strip()
+        if not api_key and active_setting.get("has_api_key") is not False:
+            api_key = _get_active_decrypted_api_key(org_id=org_id).strip()
+        if not api_key and resolve_funding_mode(active_setting) == FundingMode.PLATFORM:
+            api_key = get_platform_api_key(provider)
+        return api_key
+
     async def _invoke_http_provider(
         self,
         provider: str,
@@ -138,9 +169,9 @@ class HFInferenceService:
         full_system = f"{system_prompt}{JSON_SYSTEM_SUFFIX}"
 
         if provider == "openai":
-            api_key = active_setting.get("api_key") or _get_active_decrypted_api_key(org_id=org_id)
+            api_key = self._resolve_http_api_key(provider, active_setting, org_id=org_id)
             if not api_key:
-                raise LLMUnavailableError("OpenAI API key is not configured.")
+                raise ProviderNotConfiguredError("OpenAI API key is not configured.")
             async with httpx.AsyncClient(timeout=30.0) as client:
                 resp = await client.post(
                     "https://api.openai.com/v1/chat/completions",
@@ -163,9 +194,9 @@ class HFInferenceService:
                 return data["choices"][0]["message"]["content"]
 
         if provider == "anthropic":
-            api_key = active_setting.get("api_key") or _get_active_decrypted_api_key(org_id=org_id)
+            api_key = self._resolve_http_api_key(provider, active_setting, org_id=org_id)
             if not api_key:
-                raise LLMUnavailableError("Anthropic API key is not configured.")
+                raise ProviderNotConfiguredError("Anthropic API key is not configured.")
             async with httpx.AsyncClient(timeout=30.0) as client:
                 resp = await client.post(
                     "https://api.anthropic.com/v1/messages",
@@ -187,9 +218,9 @@ class HFInferenceService:
                 return data["content"][0]["text"]
 
         if provider == "gemini":
-            api_key = active_setting.get("api_key") or _get_active_decrypted_api_key(org_id=org_id)
+            api_key = self._resolve_http_api_key(provider, active_setting, org_id=org_id)
             if not api_key:
-                raise LLMUnavailableError("Gemini API key is not configured.")
+                raise ProviderNotConfiguredError("Gemini API key is not configured.")
             normalized_model = re.sub(r"^(?:models/)+", "", (model or "").strip())
             url = (
                 f"https://generativelanguage.googleapis.com/v1beta/models/"
@@ -223,7 +254,7 @@ class HFInferenceService:
                 or ""
             ).strip()
             if not base_url or not is_safe_ollama_url(base_url):
-                raise LLMUnavailableError(
+                raise ProviderNotConfiguredError(
                     "Ollama base URL is missing or disallowed."
                 )
             url = f"{base_url.rstrip('/')}/api/chat"
@@ -249,7 +280,7 @@ class HFInferenceService:
                 data = resp.json()
                 return data["message"]["content"]
 
-        raise LLMUnavailableError(f"Unsupported LLM provider: {provider}")
+        raise ProviderNotConfiguredError(f"Unsupported LLM provider: {provider}")
 
     async def _invoke_hf_provider(
         self,
@@ -261,7 +292,7 @@ class HFInferenceService:
     ) -> Dict[str, Any]:
         """Invoke HuggingFace InferenceClient with retries and fail closed on error."""
         if not self.client:
-            raise LLMUnavailableError(
+            raise ProviderNotConfiguredError(
                 "No LLM provider credentials configured (HF_TOKEN missing)."
             )
 
@@ -276,40 +307,39 @@ class HFInferenceService:
         )
 
         last_error: Optional[Exception] = None
+        breaker = get_circuit_breaker("llm")
         for current_model in target_models:
-            for attempt in range(2):
-                try:
-                    logger.info(
-                        "Invoking HF LLM (%s) attempt %s", current_model, attempt + 1
-                    )
-                    messages = [
-                        {
-                            "role": "system",
-                            "content": f"{system_prompt}{JSON_SYSTEM_SUFFIX}",
-                        },
-                        {"role": "user", "content": user_prompt},
-                    ]
-                    response = self.client.chat_completion(
-                        messages=messages,
-                        model=current_model,
-                        max_tokens=max_tokens,
-                        temperature=temperature,
-                    )
-                    raw_content = response.choices[0].message.content
-                    if not raw_content:
-                        raise LLMResponseError("Non-JSON response")
-                    return self._extract_json(raw_content)
-                except LLMResponseError:
+            try:
+                logger.info("Invoking HF LLM (%s)", current_model)
+                messages = [
+                    {
+                        "role": "system",
+                        "content": f"{system_prompt}{JSON_SYSTEM_SUFFIX}",
+                    },
+                    {"role": "user", "content": user_prompt},
+                ]
+                response = breaker.call(
+                    self.client.chat_completion,
+                    messages=messages,
+                    model=current_model,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                )
+                raw_content = response.choices[0].message.content
+                if not raw_content:
+                    raise LLMResponseError("Non-JSON response")
+                return self._extract_json(raw_content)
+            except (CircuitOpenError, LLMResponseError, RateLimitExceededError):
+                raise
+            except Exception as exc:
+                if is_rate_limit_exceeded_error(exc):
                     raise
-                except Exception as exc:
-                    last_error = exc
-                    logger.warning(
-                        "HF LLM error on model %s (attempt %s): %s",
-                        current_model,
-                        attempt + 1,
-                        exc,
-                    )
-                    await asyncio.sleep(1.0 * (attempt + 1))
+                last_error = exc
+                logger.warning(
+                    "HF LLM error on model %s: %s",
+                    current_model,
+                    exc,
+                )
 
         raise LLMUnavailableError(
             f"All HF LLM inference attempts failed: {last_error}"
@@ -323,6 +353,7 @@ class HFInferenceService:
         max_tokens: int = 1500,
         temperature: float = 0.1,
         org_id: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Generate structured JSON response from the active LLM provider, failing closed."""
         try:
@@ -332,49 +363,80 @@ class HFInferenceService:
             raise LLMUnavailableError(f"Failed to load active provider setting: {exc}") from exc
 
         provider = str(active_setting.get("provider") or "local").strip().lower()
+        funding_mode = resolve_funding_mode(active_setting)
+        target_model = model or active_setting.get("selected_llm") or self.default_model
+
+        logger.info(
+            "Invoking LLM provider",
+            extra={
+                "provider": provider,
+                "model": target_model,
+                "funding_mode": funding_mode.value,
+                "org_id": org_id,
+                "user_id": user_id,
+            },
+        )
+
+        rl_ctx = RateLimitContext(
+            funding_mode=funding_mode,
+            workspace_id=org_id,
+            user_id=user_id,
+            provider=provider,
+        )
+        rate_limiter.check_and_consume_request(rl_ctx)
 
         if provider in ("openai", "anthropic", "gemini", "ollama"):
             target_model = model or active_setting.get("selected_llm") or self.default_model
-            last_error: Optional[Exception] = None
-            for attempt in range(2):
+            breaker = get_circuit_breaker("llm")
+
+            async def _invoke_and_parse() -> Dict[str, Any]:
+                raw_content = await self._invoke_http_provider(
+                    provider=provider,
+                    model=target_model,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    active_setting=active_setting,
+                    org_id=org_id,
+                )
+                parsed = self._extract_json(raw_content)
+                estimated_tokens = max(
+                    1,
+                    (len(system_prompt) + len(user_prompt) + len(raw_content)) // 4,
+                )
+                rate_limiter.record_token_usage(rl_ctx, tokens=estimated_tokens)
+                return parsed
+
+            async with rate_limiter.provider_slot(rl_ctx):
                 try:
-                    raw_content = await self._invoke_http_provider(
-                        provider=provider,
-                        model=target_model,
-                        system_prompt=system_prompt,
-                        user_prompt=user_prompt,
-                        max_tokens=max_tokens,
-                        temperature=temperature,
-                        active_setting=active_setting,
-                        org_id=org_id,
-                    )
-                    return self._extract_json(raw_content)
-                except (LLMUnavailableError, LLMResponseError):
+                    return await breaker.acall(_invoke_and_parse)
+                except (CircuitOpenError, LLMUnavailableError, LLMResponseError, RateLimitExceededError):
                     raise
                 except Exception as exc:
-                    last_error = exc
-                    logger.warning(
-                        "Provider %s error on model %s (attempt %s): %s",
-                        provider,
-                        target_model,
-                        attempt + 1,
-                        exc,
-                    )
-                    await asyncio.sleep(1.0 * (attempt + 1))
-            raise LLMUnavailableError(
-                f"LLM provider '{provider}' failed after retries: {last_error}"
-            )
+                    if is_rate_limit_exceeded_error(exc):
+                        raise
+                    raise LLMUnavailableError(
+                        f"LLM provider '{provider}' failed after retries: {exc}"
+                    ) from exc
 
         if provider == "local":
-            return await self._invoke_hf_provider(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                model=model,
-                max_tokens=max_tokens,
-                temperature=temperature,
-            )
+            async with rate_limiter.provider_slot(rl_ctx):
+                result = await self._invoke_hf_provider(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    model=model,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                )
+                estimated_tokens = max(
+                    1,
+                    (len(system_prompt) + len(user_prompt) + len(json.dumps(result))) // 4,
+                )
+                rate_limiter.record_token_usage(rl_ctx, tokens=estimated_tokens)
+                return result
 
-        raise LLMUnavailableError(f"Unsupported LLM provider: {provider}")
+        raise ProviderNotConfiguredError(f"Unsupported LLM provider: {provider}")
 
 
 # Global singleton instance

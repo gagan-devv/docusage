@@ -1,13 +1,14 @@
 "use client";
 
 import React, { useState, useRef } from "react";
-import { Upload, X, FileCheck, AlertTriangle, Loader2 } from "lucide-react";
+import { Upload, X, AlertTriangle, Loader2 } from "lucide-react";
 import { api } from "@/lib/api";
+import { Contract } from "@/types";
 
 interface UploadModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onUploadSuccess: () => void;
+  onUploadSuccess: (contract?: Contract) => void;
 }
 
 export const UploadModal: React.FC<UploadModalProps> = ({ isOpen, onClose, onUploadSuccess }) => {
@@ -22,8 +23,13 @@ export const UploadModal: React.FC<UploadModalProps> = ({ isOpen, onClose, onUpl
     setError(null);
     setUploading(true);
     try {
-      await api.uploadContract(file);
-      onUploadSuccess();
+      const uploaded = await api.uploadContract(file);
+      if (uploaded?.ingestion_status === "failed") {
+        setError(uploaded.ingestion_error || "Document ingestion failed");
+        onUploadSuccess(uploaded);
+        return;
+      }
+      onUploadSuccess(uploaded);
       onClose();
     } catch (err: any) {
       setError(err.message || "Failed to upload document");

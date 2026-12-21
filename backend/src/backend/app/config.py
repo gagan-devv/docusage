@@ -25,7 +25,9 @@ class Settings(BaseSettings):
     typesafe_api_key: SecretStr = Field(default=SecretStr(""), validation_alias="TYPESAFE_API_KEY")
     typesafe_base_url: str = Field(default="https://api.typesafe.ai/v1", validation_alias="TYPESAFE_BASE_URL")
     enable_jev_grader: bool = Field(default=True, validation_alias="ENABLE_JEV_GRADER")
+    environment: str = Field(default="development", validation_alias="ENVIRONMENT")
     docusage_env: str = Field(default="development", validation_alias="DOCUSAGE_ENV")
+    qa_auth_bypass: bool = Field(default=False, validation_alias="QA_AUTH_BYPASS")
     secret_key: SecretStr = Field(default=SecretStr(""), validation_alias="SECRET_KEY")
     clerk_issuer: str = Field(default="", validation_alias="CLERK_ISSUER")
     clerk_jwks_url: str = Field(default="", validation_alias="CLERK_JWKS_URL")
@@ -50,6 +52,30 @@ class Settings(BaseSettings):
     r2_secret_access_key: SecretStr = Field(default=SecretStr(""), validation_alias="R2_SECRET_ACCESS_KEY")
     r2_bucket_name: str = Field(default="docusage-contracts", validation_alias="R2_BUCKET_NAME")
     r2_endpoint_url: str = Field(default="", validation_alias="R2_ENDPOINT_URL")
+    circuit_breaker_failure_threshold: int = Field(
+        default=5, validation_alias="CIRCUIT_BREAKER_FAILURE_THRESHOLD"
+    )
+    circuit_breaker_cooldown_seconds: float = Field(
+        default=30.0, validation_alias="CIRCUIT_BREAKER_COOLDOWN_SECONDS"
+    )
+    circuit_breaker_max_retries: int = Field(
+        default=2, validation_alias="CIRCUIT_BREAKER_MAX_RETRIES"
+    )
+    circuit_breaker_base_backoff_seconds: float = Field(
+        default=0.5, validation_alias="CIRCUIT_BREAKER_BASE_BACKOFF_SECONDS"
+    )
+    circuit_breaker_max_backoff_seconds: float = Field(
+        default=8.0, validation_alias="CIRCUIT_BREAKER_MAX_BACKOFF_SECONDS"
+    )
+
+    # Platform & BYOK Rate Limits (Package G)
+    platform_rpm_limit_workspace: int = Field(default=60, validation_alias="PLATFORM_RPM_LIMIT_WORKSPACE")
+    platform_rpm_limit_user: int = Field(default=30, validation_alias="PLATFORM_RPM_LIMIT_USER")
+    platform_tpd_limit_workspace: int = Field(default=500_000, validation_alias="PLATFORM_TPD_LIMIT_WORKSPACE")
+    platform_tpd_limit_user: int = Field(default=200_000, validation_alias="PLATFORM_TPD_LIMIT_USER")
+    platform_max_concurrent_audits_workspace: int = Field(default=5, validation_alias="PLATFORM_MAX_CONCURRENT_AUDITS_WORKSPACE")
+    platform_max_concurrent_audits_user: int = Field(default=3, validation_alias="PLATFORM_MAX_CONCURRENT_AUDITS_USER")
+    byok_max_concurrent_per_provider: int = Field(default=10, validation_alias="BYOK_MAX_CONCURRENT_PER_PROVIDER")
 
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),

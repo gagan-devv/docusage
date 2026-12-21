@@ -61,6 +61,20 @@ def test_init_pool_fails_closed_without_localhost_fallback(monkeypatch):
     assert calls == ["postgres-prod-missing"]
 
 
+def test_init_pool_uses_bumped_maxconn(monkeypatch):
+    """ThreadedConnectionPool should be initialized with maxconn >= 20."""
+    monkeypatch.setattr(db_module, "connection_pool", None)
+    captured_kwargs = {}
+
+    def fake_threaded_pool(*args, **kwargs):
+        captured_kwargs.update(kwargs)
+        return MagicMock()
+
+    monkeypatch.setattr(psycopg2.pool, "ThreadedConnectionPool", fake_threaded_pool)
+    db_module.init_db_pool()
+    assert captured_kwargs["maxconn"] == 20
+
+
 def test_pgvector_register_vector_called_on_checkout(monkeypatch):
     """Checking out a connection must register the pgvector adapter on that connection."""
     fake_conn = MagicMock()
@@ -74,7 +88,8 @@ def test_pgvector_register_vector_called_on_checkout(monkeypatch):
 
     conn = db_module.get_db_connection()
 
-    assert conn is fake_conn
+    assert isinstance(conn, db_module.CircuitBreakerConnection)
+    assert conn._conn is fake_conn
     mock_register.assert_called_once_with(fake_conn)
 
 
@@ -97,7 +112,8 @@ def test_get_db_connection_discards_stale_ssl_connection_and_retries(monkeypatch
 
     conn = db_module.get_db_connection()
 
-    assert conn is fresh_conn
+    assert isinstance(conn, db_module.CircuitBreakerConnection)
+    assert conn._conn is fresh_conn
     fake_pool.putconn.assert_called_once_with(stale_conn, close=True)
     assert fake_pool.getconn.call_count == 2
 

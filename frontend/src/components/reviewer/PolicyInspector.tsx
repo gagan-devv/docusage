@@ -18,14 +18,33 @@ export const PolicyInspector: React.FC<PolicyInspectorProps> = ({
   isLoading = false,
   onSelectCitation,
 }) => {
-  const riskScore = graphState?.risk_score ?? 0.0;
-  const riskInfo = formatRiskScore(riskScore);
-  const complianceRate = Math.max(0, Math.min(100, Math.round((1 - riskScore) * 100)));
   const status = graphState?.status || "INITIALIZING";
+  const failureReason = graphState?.failure_reason || graphState?.error || null;
+  const isFailed = status === "FAILED" || Boolean(failureReason);
   const iterations = graphState?.iteration_count ?? 1;
   const maxIterations = graphState?.max_iterations ?? 3;
   const findings: CRAGFinding[] = graphState?.crag_findings ?? [];
   const rules = graphState?.rules ?? policy?.rules ?? [];
+
+  const rawRiskScore = graphState?.risk_score ?? null;
+  const rawComplianceScore = graphState?.compliance_score ?? null;
+  const deviations = graphState?.deviations ?? [];
+  const hasValidMetrics =
+    !isFailed &&
+    (rawRiskScore !== null || rawComplianceScore !== null) &&
+    (findings.length > 0 || deviations.length > 0 || status === "AUTO_COMPLETED");
+
+  const riskInfo = hasValidMetrics && rawRiskScore !== null ? formatRiskScore(rawRiskScore) : null;
+  const effectiveCompliance =
+    rawComplianceScore !== null
+      ? rawComplianceScore
+      : rawRiskScore !== null
+      ? 1 - rawRiskScore
+      : null;
+  const complianceRate =
+    hasValidMetrics && effectiveCompliance !== null
+      ? Math.max(0, Math.min(100, Math.round(effectiveCompliance * 100)))
+      : null;
 
   return (
     <aside className="w-full md:w-96 bg-surface border border-border rounded-xl flex flex-col overflow-hidden shadow-xs">
@@ -41,33 +60,67 @@ export const PolicyInspector: React.FC<PolicyInspectorProps> = ({
       </div>
 
       <div className="p-4 flex-1 overflow-y-auto space-y-4 text-xs">
+        {/* Failure Banner */}
+        {isFailed && (
+          <div
+            role="alert"
+            className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-700 dark:text-rose-300 space-y-1"
+          >
+            <div className="flex items-center space-x-1.5 font-semibold text-[11px]">
+              <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+              <span>Audit Failed{graphState?.error_code ? ` (${graphState.error_code})` : ""}</span>
+            </div>
+            <p className="text-[11px] font-mono break-words">
+              {failureReason || "Analysis failed before producing findings."}
+            </p>
+          </div>
+        )}
+
         {/* Graph Status Banner */}
         <div className="bg-surface-secondary border border-border p-3 rounded-xl space-y-2.5">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-medium text-foreground-secondary">LangGraph Status</span>
-            <span
-              className={`font-mono text-[10px] font-semibold px-2 py-0.5 rounded border ${
-                status === "PAUSED_AT_HUMAN_REVIEW"
-                  ? "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30"
-                  : status === "APPROVED_BY_LEGAL" || status === "AUTO_COMPLETED"
-                  ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
-                  : status === "REJECTED_BY_LEGAL"
-                  ? "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30"
-                  : "bg-surface text-foreground-secondary border-border"
-              }`}
-            >
-              {status}
-            </span>
+            <div className="flex items-center gap-1.5">
+              {graphState?.funding_mode && (
+                <span
+                  data-testid="funding-mode-badge"
+                  className={`font-mono text-[10px] font-semibold px-2 py-0.5 rounded border ${
+                    graphState.funding_mode === "platform"
+                      ? "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30"
+                      : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
+                  }`}
+                >
+                  {graphState.funding_mode === "platform" ? "Platform-Funded" : "BYOK"}
+                </span>
+              )}
+              <span
+                className={`font-mono text-[10px] font-semibold px-2 py-0.5 rounded border ${
+                  status === "PAUSED_AT_HUMAN_REVIEW" || status === "AWAITING_HUMAN_DECISION"
+                    ? "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30"
+                    : status === "APPROVED_BY_LEGAL" || status === "AUTO_COMPLETED"
+                    ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
+                    : status === "REJECTED_BY_LEGAL" || status === "FAILED"
+                    ? "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30"
+                    : "bg-surface text-foreground-secondary border-border"
+                }`}
+              >
+                {status}
+              </span>
+            </div>
           </div>
 
           <div className="grid grid-cols-3 gap-2 pt-1 font-mono text-[11px] text-foreground border-t border-border">
             <div>
               <span className="text-foreground-muted block text-[10px]">Risk Metric</span>
-              <span className={`font-semibold ${riskInfo.color}`}>{riskScore.toFixed(2)}</span>
+              <span className={`font-semibold ${riskInfo ? riskInfo.color : "text-foreground-muted"}`}>
+                {hasValidMetrics && rawRiskScore !== null ? rawRiskScore.toFixed(2) : "N/A"}
+              </span>
             </div>
             <div>
               <span className="text-foreground-muted block text-[10px]">Compliance</span>
-              <span className="font-semibold text-foreground">{complianceRate}%</span>
+              <span className={`font-semibold ${complianceRate !== null ? "text-foreground" : "text-foreground-muted"}`}>
+                {complianceRate !== null ? `${complianceRate}%` : "N/A"}
+              </span>
             </div>
             <div>
               <span className="text-foreground-muted block text-[10px]">Iterations</span>

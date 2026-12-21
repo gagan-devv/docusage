@@ -9,17 +9,31 @@ from langgraph.graph import END, START, StateGraph
 
 from src.backend.agents.checkpointer import CheckpointStoreError
 from src.backend.app.config import settings
+from src.backend.app.services.circuit_breaker import CircuitOpenError
 from src.backend.app.services.crag import (
     CRAGFinding,
     execute_crag_audit_pipeline,
     refine_findings_with_feedback,
 )
+from src.backend.app.services.llm import ProviderNotConfiguredError
+from src.backend.app.services.provider_manager import get_active_setting
 from src.backend.app.services.rag import retrieve_relevant_chunks_with_metadata
+from src.backend.app.services.rate_limiter import (
+    FundingMode,
+    RateLimitContext,
+    RateLimitExceededError,
+    rate_limiter,
+    resolve_funding_mode,
+)
 from src.backend.app.utils.db import get_db_connection, release_db_connection
 from src.backend.app.utils.metrics import contract_evaluations_total
 from src.backend.app.utils.tracking import track_contract_evaluation
 
 logger = logging.getLogger("docusage.analyzer")
+
+PROVIDER_NOT_CONFIGURED_REASON = (
+    "No LLM provider credentials configured. Configure a provider in Settings to run an audit."
+)
 
 
 class ContractNotFoundError(Exception):
@@ -45,17 +59,21 @@ class ContractAnalysisState(TypedDict):
     org_id: Optional[str]
     initiated_by_user_id: Optional[str]
     audit_mode: str
+    funding_mode: str
     rules: List[Dict[str, Any]]
     retrieved_clauses: Dict[str, List[str]]
     candidate_chunks: Dict[str, List[Dict[str, Any]]]
     crag_findings: List[Dict[str, Any]]
     citations: List[Dict[str, Any]]
     deviations: List[Dict[str, Any]]
-    risk_score: float
-    compliance_score: float
+    risk_score: Optional[float]
+    compliance_score: Optional[float]
     counsel_notes: Optional[str]
     status: str
     error: Optional[str]
+    failure_reason: Optional[str]
+    error_code: Optional[str]
+    awaiting_human_decision: bool
     errors: List[str]
     human_action: Optional[str]  # 'approve', 'reject', 'revise'
     human_feedback: Optional[str]
@@ -187,12 +205,28 @@ def persist_thread_state(
 async def retriever_node(state: ContractAnalysisState) -> Dict[str, Any]:
     """Agent Node: Retrieves candidate chunks relevant to each policy rule."""
     contract_id = state["contract_id"]
-    rules = state.get("rules") or fetch_policy_rules(state["policy_id"], org_id=state.get("org_id"))
-    # Validate contract exists early so ContractNotFoundError surfaces cleanly
-    fetch_contract_metadata(contract_id)
-
+    rules = state.get("rules") or []
     retrieved_texts: Dict[str, List[str]] = {}
     candidate_chunks: Dict[str, List[Dict[str, Any]]] = {}
+
+    try:
+        if not rules:
+            rules = fetch_policy_rules(state["policy_id"], org_id=state.get("org_id"))
+        # Validate contract exists early so ContractNotFoundError surfaces cleanly
+        fetch_contract_metadata(contract_id)
+    except CircuitOpenError as exc:
+        err_msg = str(exc)
+        logger.error("Circuit open during retriever setup: %s", err_msg)
+        return _failed_state(
+            state,
+            err_msg,
+            "CIRCUIT_OPEN",
+            extra={
+                "rules": rules,
+                "retrieved_clauses": retrieved_texts,
+                "candidate_chunks": candidate_chunks,
+            },
+        )
 
     if settings.enable_multi_vector and contract_id:
         # Multi-vector retrieval runs inside execute_crag_audit_pipeline; skip duplicate single-vector pass.
@@ -207,18 +241,41 @@ async def retriever_node(state: ContractAnalysisState) -> Dict[str, Any]:
         r_name = rule.get("name", "rule")
         query = rule.get("query", r_name)
         try:
-            chunks = retrieve_relevant_chunks_with_metadata(query, contract_id, top_k=3)
+            chunks = retrieve_relevant_chunks_with_metadata(
+                query,
+                contract_id,
+                top_k=3,
+                org_id=state.get("org_id"),
+                user_id=state.get("initiated_by_user_id"),
+            )
+        except CircuitOpenError as exc:
+            err_msg = str(exc)
+            logger.error("Circuit open during retrieval for rule '%s': %s", r_name, err_msg)
+            return _failed_state(
+                state,
+                err_msg,
+                "CIRCUIT_OPEN",
+                extra={
+                    "rules": rules,
+                    "retrieved_clauses": retrieved_texts,
+                    "candidate_chunks": candidate_chunks,
+                },
+            )
         except Exception as exc:
-            err_msg = f"Retrieval failed for rule '{r_name}': {exc}"
+            is_rate_limit = isinstance(exc, RateLimitExceededError)
+            err_msg = str(exc) if is_rate_limit else f"Retrieval failed for rule '{r_name}': {exc}"
+            err_code = exc.error_code if is_rate_limit else "RETRIEVAL_ERROR"
             logger.error(err_msg)
-            return {
-                "rules": rules,
-                "retrieved_clauses": retrieved_texts,
-                "candidate_chunks": candidate_chunks,
-                "status": "FAILED",
-                "error": err_msg,
-                "errors": [*state.get("errors", []), err_msg],
-            }
+            return _failed_state(
+                state,
+                err_msg,
+                err_code,
+                extra={
+                    "rules": rules,
+                    "retrieved_clauses": retrieved_texts,
+                    "candidate_chunks": candidate_chunks,
+                },
+            )
         candidate_chunks[r_name] = chunks
         retrieved_texts[r_name] = [c.get("text", "") for c in chunks]
 
@@ -261,16 +318,97 @@ def _compute_risk_score(findings: List[CRAGFinding], rules: List[Dict[str, Any]]
     return float(unfulfilled / total_rules)
 
 
+def _failed_state(
+    state: ContractAnalysisState,
+    err_msg: str,
+    error_code: str,
+    *,
+    reset_human: bool = False,
+    clear_findings: bool = False,
+    extra: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build a fail-closed FAILED state update dict for graph nodes."""
+    result: Dict[str, Any] = {
+        "risk_score": None,
+        "compliance_score": None,
+        "status": "FAILED",
+        "error": err_msg,
+        "failure_reason": err_msg,
+        "error_code": error_code,
+        "awaiting_human_decision": False,
+        "errors": [*state.get("errors", []), err_msg],
+    }
+    if clear_findings:
+        result["crag_findings"] = []
+        result["citations"] = []
+        result["deviations"] = []
+    if reset_human:
+        result["human_action"] = None
+        result["human_feedback"] = None
+    if extra:
+        result.update(extra)
+    return result
+
+
+def _provider_not_configured_state(state: ContractAnalysisState, reset_human: bool = False) -> Dict[str, Any]:
+    return _failed_state(
+        state,
+        PROVIDER_NOT_CONFIGURED_REASON,
+        "PROVIDER_NOT_CONFIGURED",
+        reset_human=reset_human,
+        clear_findings=True,
+    )
+
+
 async def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
     """Agent Node: Audits chunks using CRAG or refines prior findings with counsel feedback."""
     if state.get("status") == "FAILED" or state.get("error"):
-        return {"status": "FAILED"}
+        err_msg = state.get("failure_reason") or state.get("error") or "Audit aborted due to prior failure"
+        return {
+            "risk_score": None,
+            "compliance_score": None,
+            "status": "FAILED",
+            "error": err_msg,
+            "failure_reason": err_msg,
+            "error_code": state.get("error_code") or "EXECUTION_ERROR",
+            "awaiting_human_decision": False,
+        }
 
     rules = state.get("rules", [])
     candidate_chunks = state.get("candidate_chunks", {})
-    contract_meta = fetch_contract_metadata(state["contract_id"])
+    try:
+        contract_meta = fetch_contract_metadata(state["contract_id"])
+    except CircuitOpenError as exc:
+        err_msg = str(exc)
+        logger.error("Circuit open during auditor setup: %s", err_msg)
+        return _failed_state(
+            state,
+            err_msg,
+            "CIRCUIT_OPEN",
+            reset_human=True,
+            clear_findings=True,
+        )
     counsel_notes = state.get("counsel_notes")
     org_id = state.get("org_id")
+    user_id = state.get("initiated_by_user_id")
+
+    try:
+        active_setting = await get_active_setting(org_id=org_id)
+    except Exception:
+        active_setting = None
+
+    if active_setting is not None:
+        provider_id = str(active_setting.get("provider") or "local").strip().lower()
+        missing_creds = bool(active_setting.get("missing_credentials"))
+        is_configured = active_setting.get("is_configured")
+        is_platform_funded = active_setting.get("funding_mode") == FundingMode.PLATFORM.value
+        if missing_creds or is_configured is False or (
+            provider_id in ("openai", "anthropic", "gemini")
+            and not active_setting.get("has_api_key")
+            and not (is_platform_funded and is_configured is True)
+        ):
+            logger.warning("Audit blocked: provider '%s' is not configured (org_id=%s)", provider_id, org_id)
+            return _provider_not_configured_state(state, reset_human=True)
 
     is_revision = state.get("human_action") == "revise" and bool(state.get("crag_findings"))
 
@@ -284,36 +422,46 @@ async def auditor_node(state: ContractAnalysisState) -> Dict[str, Any]:
                     findings,
                     contract_meta.get("name", "document"),
                     org_id=org_id,
+                    user_id=user_id,
                 )
                 findings = refine_res.get("findings", findings)
                 risk_score = refine_res.get("risk_score", risk_score)
                 counsel_notes = refine_res.get("counsel_notes", counsel_notes)
+            except ProviderNotConfiguredError as exc:
+                logger.warning("Refinement blocked due to unconfigured provider: %s", exc)
+                return _provider_not_configured_state(state, reset_human=True)
+            except CircuitOpenError as exc:
+                err_msg = str(exc)
+                logger.error("Circuit open during refinement: %s", err_msg)
+                return _failed_state(state, err_msg, "CIRCUIT_OPEN", reset_human=True)
             except Exception as exc:
-                err_msg = f"Refinement failed: {exc}"
+                is_rate_limit = isinstance(exc, RateLimitExceededError)
+                err_msg = str(exc) if is_rate_limit else f"Refinement failed: {exc}"
+                err_code = exc.error_code if is_rate_limit else "AUDIT_ERROR"
                 logger.error(err_msg)
-                return {
-                    "status": "FAILED",
-                    "error": err_msg,
-                    "errors": [*state.get("errors", []), err_msg],
-                    "human_action": None,
-                    "human_feedback": None,
-                }
+                return _failed_state(state, err_msg, err_code, reset_human=True)
     else:
         try:
             findings = await execute_crag_audit_pipeline(
-                rules, candidate_chunks, contract_meta, org_id=org_id
+                rules, candidate_chunks, contract_meta, org_id=org_id, user_id=user_id
             )
+        except ProviderNotConfiguredError as exc:
+            logger.warning("CRAG audit blocked due to unconfigured provider: %s", exc)
+            return _provider_not_configured_state(state)
+        except CircuitOpenError as exc:
+            err_msg = str(exc)
+            logger.error("Circuit open during CRAG audit pipeline: %s", err_msg)
+            return _failed_state(state, err_msg, "CIRCUIT_OPEN", clear_findings=True)
         except Exception as exc:
-            err_msg = f"CRAG audit pipeline failed: {exc}"
+            is_rate_limit = isinstance(exc, RateLimitExceededError)
+            err_msg = str(exc) if is_rate_limit else f"CRAG audit pipeline failed: {exc}"
+            err_code = exc.error_code if is_rate_limit else "AUDIT_ERROR"
             logger.error(err_msg)
-            return {
-                "crag_findings": [],
-                "citations": [],
-                "deviations": [],
-                "status": "FAILED",
-                "error": err_msg,
-                "errors": [*state.get("errors", []), err_msg],
-            }
+            return _failed_state(state, err_msg, err_code, clear_findings=True)
+        if not findings:
+            err_msg = "CRAG audit pipeline produced no findings"
+            logger.error(err_msg)
+            return _failed_state(state, err_msg, "AUDIT_ERROR", clear_findings=True)
         risk_score = _compute_risk_score(findings, rules)
 
     all_citations = _collect_citations(findings)
@@ -348,7 +496,8 @@ def should_require_human_review(state: ContractAnalysisState) -> str:
         d.get("risk") == "HIGH" and d.get("confidence_score", 0.0) >= 0.75
         for d in deviations
     )
-    if state.get("risk_score", 0.0) > 0.3 or has_high_risk_deviation:
+    risk_score = state.get("risk_score")
+    if (risk_score is not None and risk_score > 0.3) or has_high_risk_deviation:
         return "human_review"
     return "finalize"
 
@@ -379,11 +528,34 @@ def refinement_node(state: ContractAnalysisState) -> Dict[str, Any]:
 def finalizer_node(state: ContractAnalysisState) -> Dict[str, Any]:
     """Finalizer Node: Computes final status & logs compliance/audit metrics."""
     if state.get("status") == "FAILED" or state.get("error"):
-        return {"status": "FAILED"}
+        err_msg = state.get("failure_reason") or state.get("error") or "Execution failed"
+        return {
+            "status": "FAILED",
+            "risk_score": None,
+            "compliance_score": None,
+            "failure_reason": err_msg,
+            "error": err_msg,
+            "error_code": state.get("error_code") or "EXECUTION_ERROR",
+            "awaiting_human_decision": False,
+        }
 
-    compliance_score = float(1.0 - state.get("risk_score", 0.0))
-    human_action = state.get("human_action")
     findings = state.get("crag_findings", [])
+    if not findings:
+        err_msg = "Audit produced no findings"
+        return {
+            "status": "FAILED",
+            "risk_score": None,
+            "compliance_score": None,
+            "failure_reason": err_msg,
+            "error": err_msg,
+            "error_code": "AUDIT_ERROR",
+            "awaiting_human_decision": False,
+        }
+
+    raw_risk = state.get("risk_score")
+    risk_score = float(raw_risk if raw_risk is not None else 0.0)
+    compliance_score = float(1.0 - risk_score)
+    human_action = state.get("human_action")
 
     if human_action == "reject":
         final_status = "REJECTED_BY_LEGAL"
@@ -397,7 +569,7 @@ def finalizer_node(state: ContractAnalysisState) -> Dict[str, Any]:
         final_status = "AUTO_COMPLETED"
 
     persist_eval_metric(state["contract_id"], "compliance_score", compliance_score)
-    persist_eval_metric(state["contract_id"], "risk_score", state.get("risk_score", 0.0))
+    persist_eval_metric(state["contract_id"], "risk_score", risk_score)
 
     try:
         contract_evaluations_total.labels(status=final_status).inc()
@@ -409,7 +581,7 @@ def finalizer_node(state: ContractAnalysisState) -> Dict[str, Any]:
         policy_id=state.get("policy_id"),
         metrics={
             "compliance_score": compliance_score,
-            "risk_score": float(state.get("risk_score", 0.0)),
+            "risk_score": risk_score,
             "iteration_count": float(state.get("iteration_count", 1)),
         },
         params={
@@ -421,8 +593,9 @@ def finalizer_node(state: ContractAnalysisState) -> Dict[str, Any]:
 
     return {
         "status": final_status,
-        "risk_score": state.get("risk_score", 0.0),
+        "risk_score": risk_score,
         "compliance_score": compliance_score,
+        "awaiting_human_decision": False,
     }
 
 
@@ -479,11 +652,48 @@ class ContractAnalysisEngine:
 
     def _format_response(self, thread_id: str, snapshot: Any) -> Dict[str, Any]:
         next_nodes = list(snapshot.next) if snapshot and snapshot.next else []
+        raw_state = dict(snapshot.values) if snapshot and snapshot.values else {}
+        status = raw_state.get("status", "started")
+        error = raw_state.get("error")
+        failure_reason = raw_state.get("failure_reason") or error
+        error_code = raw_state.get("error_code")
+        crag_findings = raw_state.get("crag_findings") or []
+
+        if status == "FAILED" or error:
+            status = "FAILED"
+            if not error_code:
+                error_code = "EXECUTION_ERROR"
+            raw_state["status"] = "FAILED"
+            raw_state["risk_score"] = None
+            raw_state["compliance_score"] = None
+            raw_state["failure_reason"] = failure_reason
+            raw_state["error_code"] = error_code
+
+        awaiting_human_decision = (
+            ("human_review" in next_nodes)
+            and (status != "FAILED")
+            and (not failure_reason)
+            and (len(crag_findings) > 0)
+        )
+        raw_state.setdefault("awaiting_human_decision", awaiting_human_decision)
+        raw_state["awaiting_human_decision"] = awaiting_human_decision
+        raw_state.setdefault("failure_reason", failure_reason)
+        raw_state.setdefault("error_code", error_code)
+        raw_state.setdefault("risk_score", None)
+        raw_state.setdefault("compliance_score", None)
+        raw_state.setdefault("funding_mode", FundingMode.BYOK.value)
+
+        top_status = "AWAITING_HUMAN_DECISION" if awaiting_human_decision else status
         return {
             "thread_id": thread_id,
-            "is_interrupted": "human_review" in next_nodes,
+            "status": top_status,
+            "is_interrupted": awaiting_human_decision,
+            "awaiting_human_decision": awaiting_human_decision,
+            "failure_reason": failure_reason,
+            "error_code": error_code,
+            "funding_mode": raw_state.get("funding_mode"),
             "next_step": next_nodes,
-            "state": snapshot.values,
+            "state": raw_state,
         }
 
     async def astart_review(
@@ -497,6 +707,30 @@ class ContractAnalysisEngine:
         audit_mode: str = "standard",
     ) -> Dict[str, Any]:
         config = {"configurable": {"thread_id": thread_id}}
+        active_setting: Dict[str, Any] = {"provider": "local", "has_api_key": False}
+        try:
+            loaded = await get_active_setting(org_id=org_id)
+            if isinstance(loaded, dict):
+                active_setting = loaded
+        except Exception as exc:
+            logger.debug("Failed to load active setting in astart_review: %s", exc)
+
+        provider = str(active_setting.get("provider") or "local").strip().lower()
+        funding_mode = resolve_funding_mode(active_setting).value
+
+        logger.info(
+            "Starting contract analysis audit",
+            extra={
+                "contract_id": str(contract_id),
+                "policy_id": policy_id,
+                "thread_id": thread_id,
+                "org_id": org_id,
+                "user_id": initiated_by_user_id,
+                "provider": provider,
+                "funding_mode": funding_mode,
+            },
+        )
+
         initial_state: ContractAnalysisState = {
             "contract_id": contract_id,
             "policy_id": policy_id,
@@ -504,17 +738,21 @@ class ContractAnalysisEngine:
             "org_id": org_id,
             "initiated_by_user_id": initiated_by_user_id,
             "audit_mode": audit_mode,
+            "funding_mode": funding_mode,
             "rules": [],
             "retrieved_clauses": {},
             "candidate_chunks": {},
             "crag_findings": [],
             "citations": [],
             "deviations": [],
-            "risk_score": 0.0,
-            "compliance_score": 1.0,
+            "risk_score": None,
+            "compliance_score": None,
             "counsel_notes": None,
             "status": "started",
             "error": None,
+            "failure_reason": None,
+            "error_code": None,
+            "awaiting_human_decision": False,
             "errors": [],
             "human_action": None,
             "human_feedback": None,
@@ -522,7 +760,14 @@ class ContractAnalysisEngine:
             "max_iterations": 3,
         }
 
-        await self.graph.ainvoke(initial_state, config)
+        rl_ctx = RateLimitContext(
+            funding_mode=funding_mode,
+            workspace_id=org_id,
+            user_id=initiated_by_user_id,
+            provider=provider,
+        )
+        async with rate_limiter.audit_slot(rl_ctx):
+            await self.graph.ainvoke(initial_state, config)
         snapshot = await self.graph.aget_state(config)
         resp = self._format_response(thread_id, snapshot)
         persist_thread_state(
@@ -555,7 +800,27 @@ class ContractAnalysisEngine:
             config,
             {"human_action": action, "human_feedback": feedback},
         )
-        await self.graph.ainvoke(None, config)
+        snap_values = snapshot.values or {}
+        org_id = snap_values.get("org_id")
+        user_id = snap_values.get("initiated_by_user_id")
+        active_setting: Dict[str, Any] = {"provider": "local", "has_api_key": False}
+        try:
+            loaded = await get_active_setting(org_id=org_id)
+            if isinstance(loaded, dict):
+                active_setting = loaded
+        except Exception as exc:
+            logger.debug("Failed to load active setting in asubmit_human_decision: %s", exc)
+        provider = str(active_setting.get("provider") or "local").strip().lower()
+        funding_mode = snap_values.get("funding_mode") or resolve_funding_mode(active_setting).value
+
+        rl_ctx = RateLimitContext(
+            funding_mode=funding_mode,
+            workspace_id=org_id,
+            user_id=user_id,
+            provider=provider,
+        )
+        async with rate_limiter.audit_slot(rl_ctx):
+            await self.graph.ainvoke(None, config)
         final_snapshot = await self.graph.aget_state(config)
         resp = self._format_response(thread_id, final_snapshot)
         values = final_snapshot.values

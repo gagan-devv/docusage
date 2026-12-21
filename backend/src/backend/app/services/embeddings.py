@@ -9,6 +9,18 @@ from sentence_transformers import SentenceTransformer
 
 from src.backend.app.config import settings
 from src.backend.app.services import provider_manager
+from src.backend.app.services.circuit_breaker import (
+    CircuitOpenError,
+    get_circuit_breaker,
+    is_rate_limit_exceeded_error,
+)
+from src.backend.app.services.rate_limiter import (
+    FundingMode,
+    RateLimitContext,
+    RateLimitExceededError,
+    rate_limiter,
+    resolve_funding_mode,
+)
 
 logger = logging.getLogger("docusage.embeddings")
 
@@ -69,10 +81,20 @@ def resolve_embedding_config(org_id: Optional[str] = None) -> Dict[str, Any]:
         active = _run_coro_sync(provider_manager.get_active_setting(org_id=org_id))
     except Exception as exc:
         logger.warning("Failed to load active embedding setting (falling back to local): %s", exc)
-        return {"provider": "local", "model": fallback_model, "api_key": ""}
+        return {
+            "provider": "local",
+            "model": fallback_model,
+            "api_key": "",
+            "funding_mode": FundingMode.BYOK.value,
+        }
 
     if not isinstance(active, dict):
-        return {"provider": "local", "model": fallback_model, "api_key": ""}
+        return {
+            "provider": "local",
+            "model": fallback_model,
+            "api_key": "",
+            "funding_mode": FundingMode.BYOK.value,
+        }
 
     provider = str(active.get("provider") or "local").strip().lower()
     selected_model = str(active.get("selected_embedding") or "").strip()
@@ -82,27 +104,42 @@ def resolve_embedding_config(org_id: Optional[str] = None) -> Dict[str, Any]:
             "provider": "local",
             "model": selected_model or fallback_model,
             "api_key": "",
+            "funding_mode": FundingMode.BYOK.value,
         }
 
     if provider == "gemini":
-        api_key = ""
-        try:
-            api_key = provider_manager.get_active_decrypted_api_key(org_id=org_id) or ""
-        except Exception as exc:
-            logger.warning("Failed to read decrypted Gemini API key from DB: %s", exc)
-        if not api_key:
-            api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
+        db_api_key = str(active.get("api_key") or "").strip()
+        if not db_api_key and active.get("has_api_key") is not False:
+            try:
+                db_api_key = (provider_manager.get_active_decrypted_api_key(org_id=org_id) or "").strip()
+            except Exception as exc:
+                logger.warning("Failed to read decrypted Gemini API key from DB: %s", exc)
+        funding_mode = resolve_funding_mode(
+            active,
+            provider="gemini",
+            has_api_key=bool(db_api_key) or bool(active.get("has_api_key")),
+            api_key=db_api_key,
+        )
+        api_key = db_api_key
+        if not api_key and funding_mode == FundingMode.PLATFORM:
+            api_key = provider_manager.get_platform_api_key("gemini")
         return {
             "provider": "gemini",
             "model": selected_model or DEFAULT_GEMINI_EMBEDDING_MODEL,
             "api_key": api_key,
+            "funding_mode": funding_mode.value,
         }
 
     logger.warning(
         "Embedding provider '%s' is not configured for vector generation; falling back to local.",
         provider,
     )
-    return {"provider": "local", "model": fallback_model, "api_key": ""}
+    return {
+        "provider": "local",
+        "model": fallback_model,
+        "api_key": "",
+        "funding_mode": FundingMode.BYOK.value,
+    }
 
 
 def get_active_embedding_model(org_id: Optional[str] = None) -> str:
@@ -121,7 +158,7 @@ def _gemini_embed_query(text: str, model: str, api_key: str) -> List[float]:
         "taskType": "RETRIEVAL_QUERY",
         "outputDimensionality": EMBEDDING_DIMENSION,
     }
-    try:
+    def _call_gemini_query() -> Dict[str, Any]:
         with httpx.Client(timeout=30.0) as client:
             resp = client.post(
                 url,
@@ -129,10 +166,15 @@ def _gemini_embed_query(text: str, model: str, api_key: str) -> List[float]:
                 json=payload,
             )
             resp.raise_for_status()
-            data = resp.json()
-    except EmbeddingError:
+            return resp.json()
+
+    try:
+        data = get_circuit_breaker("embedding").call(_call_gemini_query)
+    except (CircuitOpenError, EmbeddingError, RateLimitExceededError):
         raise
     except Exception as exc:
+        if is_rate_limit_exceeded_error(exc):
+            raise
         raise EmbeddingError(f"Gemini embedContent request failed: {exc}") from exc
 
     values = (data.get("embedding") or {}).get("values")
@@ -165,17 +207,22 @@ def _gemini_embed_documents(texts: List[str], model: str, api_key: str) -> List[
                     for t in batch
                 ]
             }
-            try:
+            def _call_gemini_batch() -> Dict[str, Any]:
                 resp = client.post(
                     url,
                     headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
                     json=payload,
                 )
                 resp.raise_for_status()
-                data = resp.json()
-            except EmbeddingError:
+                return resp.json()
+
+            try:
+                data = get_circuit_breaker("embedding").call(_call_gemini_batch)
+            except (CircuitOpenError, EmbeddingError, RateLimitExceededError):
                 raise
             except Exception as exc:
+                if is_rate_limit_exceeded_error(exc):
+                    raise
                 raise EmbeddingError(f"Gemini batchEmbedContents request failed: {exc}") from exc
 
             raw_embeddings = data.get("embeddings")
@@ -205,12 +252,17 @@ def _local_embed_texts(
 ) -> List[List[float]]:
     if not texts:
         return []
-    try:
+    def _encode_local() -> Any:
         model = local_model_fn() if local_model_fn is not None else get_local_embedding_model(model_name)
-        encoded = model.encode(texts)
-    except EmbeddingError:
+        return model.encode(texts)
+
+    try:
+        encoded = get_circuit_breaker("embedding").call(_encode_local)
+    except (CircuitOpenError, EmbeddingError):
         raise
     except Exception as exc:
+        if is_rate_limit_exceeded_error(exc):
+            raise
         raise EmbeddingError(f"Local embedding generation failed: {exc}") from exc
 
     raw_list = encoded.tolist() if hasattr(encoded, "tolist") else list(encoded)
@@ -225,25 +277,73 @@ def embed_documents(
     texts: List[str],
     org_id: Optional[str] = None,
     local_model_fn: Optional[Callable[[], Any]] = None,
+    user_id: Optional[str] = None,
 ) -> List[List[float]]:
     """Embed a list of document chunks using the active workspace embedding provider."""
     if not texts:
         return []
 
     cfg = resolve_embedding_config(org_id=org_id)
-    if cfg["provider"] == "gemini":
-        return _gemini_embed_documents(texts, model=cfg["model"], api_key=cfg["api_key"])
-    return _local_embed_texts(texts, model_name=cfg["model"], local_model_fn=local_model_fn)
+    funding_mode = cfg.get("funding_mode", FundingMode.BYOK.value)
+    logger.info(
+        "Generating document embeddings",
+        extra={
+            "provider": cfg["provider"],
+            "model": cfg["model"],
+            "funding_mode": funding_mode,
+            "org_id": org_id,
+            "user_id": user_id,
+        },
+    )
+    rl_ctx = RateLimitContext(
+        funding_mode=funding_mode,
+        workspace_id=org_id,
+        user_id=user_id,
+        provider=cfg["provider"],
+    )
+    rate_limiter.check_and_consume_request(rl_ctx)
+    with rate_limiter.sync_provider_slot(rl_ctx):
+        if cfg["provider"] == "gemini":
+            vectors = _gemini_embed_documents(texts, model=cfg["model"], api_key=cfg["api_key"])
+        else:
+            vectors = _local_embed_texts(texts, model_name=cfg["model"], local_model_fn=local_model_fn)
+    estimated_tokens = max(1, sum(len(t) for t in texts) // 4)
+    rate_limiter.record_token_usage(rl_ctx, tokens=estimated_tokens)
+    return vectors
 
 
 def embed_query(
     text: str,
     org_id: Optional[str] = None,
     local_model_fn: Optional[Callable[[], Any]] = None,
+    user_id: Optional[str] = None,
 ) -> List[float]:
     """Embed a single search query using the active workspace embedding provider."""
     cfg = resolve_embedding_config(org_id=org_id)
-    if cfg["provider"] == "gemini":
-        return _gemini_embed_query(text, model=cfg["model"], api_key=cfg["api_key"])
-    vectors = _local_embed_texts([text], model_name=cfg["model"], local_model_fn=local_model_fn)
-    return vectors[0]
+    funding_mode = cfg.get("funding_mode", FundingMode.BYOK.value)
+    logger.info(
+        "Generating query embedding",
+        extra={
+            "provider": cfg["provider"],
+            "model": cfg["model"],
+            "funding_mode": funding_mode,
+            "org_id": org_id,
+            "user_id": user_id,
+        },
+    )
+    rl_ctx = RateLimitContext(
+        funding_mode=funding_mode,
+        workspace_id=org_id,
+        user_id=user_id,
+        provider=cfg["provider"],
+    )
+    rate_limiter.check_and_consume_request(rl_ctx)
+    with rate_limiter.sync_provider_slot(rl_ctx):
+        if cfg["provider"] == "gemini":
+            vector = _gemini_embed_query(text, model=cfg["model"], api_key=cfg["api_key"])
+        else:
+            vectors = _local_embed_texts([text], model_name=cfg["model"], local_model_fn=local_model_fn)
+            vector = vectors[0]
+    estimated_tokens = max(1, len(text) // 4)
+    rate_limiter.record_token_usage(rl_ctx, tokens=estimated_tokens)
+    return vector

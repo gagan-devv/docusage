@@ -6,6 +6,10 @@ from typing import Any
 
 import numpy as np
 from src.backend.app.config import settings
+from src.backend.app.services.circuit_breaker import (
+    CircuitOpenError,
+    is_rate_limit_exceeded_error,
+)
 from src.backend.app.services.embeddings import (
     embed_query,
     get_active_embedding_model,
@@ -19,7 +23,7 @@ from src.backend.app.services.rag import (
     decode_pgvector,
     get_embedding_model,
 )
-from src.backend.app.utils.db import get_db_connection, release_db_connection
+from src.backend.app.utils.db import get_db_connection, get_guarded_cursor, release_db_connection
 
 logger = logging.getLogger("docusage.multi_vector")
 
@@ -39,6 +43,7 @@ class LegalMultiVectorRetriever:
         use_reranker: bool = False,
         filter_metadata: dict[str, Any] | None = None,
         org_id: str | None = None,
+        user_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """
         Retrieve clauses using MultiVector approach.
@@ -58,6 +63,7 @@ class LegalMultiVectorRetriever:
             use_reranker,
             filter_metadata,
             org_id,
+            user_id,
         )
 
     def _retrieve_clauses_sync(
@@ -68,17 +74,21 @@ class LegalMultiVectorRetriever:
         use_reranker: bool,
         filter_metadata: dict[str, Any] | None,
         org_id: str | None = None,
+        user_id: str | None = None,
     ) -> list[dict[str, Any]]:
         conn = None
         try:
             conn = get_db_connection()
             _safe_register_vector(conn)
-            cursor = conn.cursor()
+            cursor = get_guarded_cursor(conn)
 
             resolved_org_id = org_id or _resolve_contract_org_id(cursor, valid_uuid)
             active_model = get_active_embedding_model(org_id=resolved_org_id)
+            embed_kwargs: dict[str, Any] = {"org_id": resolved_org_id, "local_model_fn": get_embedding_model}
+            if user_id is not None:
+                embed_kwargs["user_id"] = user_id
             query_embedding = np.asarray(
-                embed_query(query, org_id=resolved_org_id, local_model_fn=get_embedding_model),
+                embed_query(query, **embed_kwargs),
                 dtype=np.float32,
             )
 
@@ -230,9 +240,11 @@ class LegalMultiVectorRetriever:
 
             return results[:top_k]
 
-        except RetrievalError:
+        except (RetrievalError, CircuitOpenError):
             raise
         except Exception as exc:
+            if is_rate_limit_exceeded_error(exc):
+                raise
             logger.error(f"❌ MultiVector retrieval failed: {exc}")
             raise RetrievalError(f"MultiVector retrieval failed: {exc}") from exc
         finally:

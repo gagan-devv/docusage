@@ -7,13 +7,17 @@ import numpy as np
 from sentence_transformers import SentenceTransformer
 
 from src.backend.app.config import settings
+from src.backend.app.services.circuit_breaker import (
+    CircuitOpenError,
+    is_rate_limit_exceeded_error,
+)
 from src.backend.app.services.embeddings import (
     embed_documents,
     embed_query,
     get_active_embedding_model,
     get_local_embedding_model,
 )
-from src.backend.app.utils.db import get_db_connection, release_db_connection
+from src.backend.app.utils.db import get_db_connection, get_guarded_cursor, release_db_connection
 from src.backend.app.utils.metrics import rag_search_duration_seconds
 
 try:
@@ -63,11 +67,17 @@ def _safe_register_vector(conn: Any) -> None:
 
 
 def decode_pgvector(raw: Any) -> Optional[np.ndarray]:
-    """Decode a pgvector column value from ndarray, sequence, or '[...]' string."""
+    """Decode a pgvector column value from Vector, ndarray, sequence, bytes, or '[...]' string."""
     if raw is None:
         return None
     if isinstance(raw, np.ndarray):
         return raw.astype(np.float32, copy=False)
+    to_numpy = getattr(raw, "to_numpy", None)
+    if callable(to_numpy):
+        return np.asarray(to_numpy(), dtype=np.float32)
+    to_list = getattr(raw, "to_list", None)
+    if callable(to_list):
+        return np.asarray(to_list(), dtype=np.float32)
     if isinstance(raw, (list, tuple)):
         return np.asarray(raw, dtype=np.float32)
     if isinstance(raw, (bytes, bytearray, memoryview)):
@@ -138,6 +148,7 @@ def retrieve_relevant_chunks_with_metadata(
     contract_id: Any,
     top_k: int = 3,
     org_id: Optional[str] = None,
+    user_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Hybrid Retrieval: Combines pgvector dense cosine similarity with sparse BM25 keyword matching via RRF."""
     if contract_id is None or not str(contract_id).strip():
@@ -148,12 +159,15 @@ def retrieve_relevant_chunks_with_metadata(
     try:
         conn = get_db_connection()
         _safe_register_vector(conn)
-        cursor = conn.cursor()
+        cursor = get_guarded_cursor(conn)
 
         resolved_org_id = org_id or _resolve_contract_org_id(cursor, valid_uuid)
         active_model = get_active_embedding_model(org_id=resolved_org_id)
+        embed_kwargs: Dict[str, Any] = {"org_id": resolved_org_id, "local_model_fn": get_embedding_model}
+        if user_id is not None:
+            embed_kwargs["user_id"] = user_id
         query_embedding = np.asarray(
-            embed_query(query, org_id=resolved_org_id, local_model_fn=get_embedding_model),
+            embed_query(query, **embed_kwargs),
             dtype=np.float32,
         )
 
@@ -223,9 +237,11 @@ def retrieve_relevant_chunks_with_metadata(
 
         fused_candidates.sort(key=lambda x: x[1], reverse=True)
         return [c for c, _ in fused_candidates[:top_k]]
-    except RetrievalError:
+    except (RetrievalError, CircuitOpenError):
         raise
     except Exception as exc:
+        if is_rate_limit_exceeded_error(exc):
+            raise
         raise RetrievalError(f"RAG retrieval failed: {exc}") from exc
     finally:
         if conn is not None:

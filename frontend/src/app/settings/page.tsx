@@ -5,6 +5,8 @@ import { Navbar } from "@/components/layout/Navbar";
 import { useTheme } from "@/components/theme/ThemeProvider";
 import { api } from "@/lib/api";
 import { ModelProvider, UserSetting, OllamaModelTag } from "@/types";
+import { FundingModeBadge } from "@/components/settings/FundingModeBadge";
+import { getProviderReadiness } from "@/components/settings/providerReadiness";
 import {
   Settings,
   Cpu,
@@ -115,6 +117,11 @@ export default function SettingsPage() {
       : currentProvider.embedding_models
     : [];
 
+  const { activeProviderName, isProviderReady, providerStatusLabel } = getProviderReadiness(
+    providers,
+    activeSetting,
+  );
+
   return (
     <div className="min-h-screen flex flex-col bg-canvas text-foreground transition-colors duration-150">
       <Navbar />
@@ -200,10 +207,37 @@ export default function SettingsPage() {
 
         {/* AI Provider Configuration Form */}
         <form onSubmit={handleSave} className="bg-surface border border-border rounded-xl p-5 sm:p-6 space-y-5 shadow-xs">
-          <div className="flex items-center space-x-2 pb-2 border-b border-border">
-            <Cpu className="w-4 h-4 text-emerald-500" />
-            <h2 className="text-sm font-semibold text-foreground">AI Model Provider Setup</h2>
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-border">
+            <div className="flex items-center space-x-2">
+              <Cpu className="w-4 h-4 text-emerald-500" />
+              <h2 className="text-sm font-semibold text-foreground">AI Model Provider Setup</h2>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {activeSetting && (
+                <div data-testid="active-provider-readiness" className="flex items-center space-x-2 text-xs">
+                  <span className="text-foreground-secondary">Active:</span>
+                  <span className="font-semibold text-foreground">{activeProviderName}</span>
+                  <span
+                    className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-mono border ${
+                      isProviderReady
+                        ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
+                        : "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40"
+                    }`}
+                  >
+                    {providerStatusLabel}
+                  </span>
+                </div>
+              )}
+              <FundingModeBadge fundingMode={activeSetting?.funding_mode} />
+            </div>
           </div>
+
+          {activeSetting && activeSetting.status_reason && (
+            <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-xs flex items-center space-x-2">
+              <AlertCircle className="w-4 h-4 shrink-0 text-amber-500" />
+              <span>{activeSetting.status_reason}</span>
+            </div>
+          )}
 
           <div className="space-y-4">
             {/* Provider Selection */}

@@ -1,11 +1,13 @@
 import ipaddress
+import os
 import socket
 import httpx
 from typing import Dict, Any, List, Optional, Union
 from urllib.parse import urlparse
 from src.backend.app.config import settings
-from src.backend.app.utils.db import get_db_connection, release_db_connection
+from src.backend.app.utils.db import get_db_connection, get_guarded_cursor, release_db_connection
 from src.backend.app.utils.security import encrypt_api_key, decrypt_api_key, mask_api_key
+from src.backend.app.services.rate_limiter import FundingMode, resolve_funding_mode
 
 SUPPORTED_PROVIDERS = [
     {
@@ -54,7 +56,100 @@ SUPPORTED_PROVIDERS = [
     },
 ]
 
-_ALLOWED_PROVIDER_IDS = {p["id"] for p in SUPPORTED_PROVIDERS}
+_PROVIDER_MAP = {p["id"]: p for p in SUPPORTED_PROVIDERS}
+_ALLOWED_PROVIDER_IDS = set(_PROVIDER_MAP.keys())
+
+_PLATFORM_KEY_ENV_VARS: Dict[str, tuple[str, ...]] = {
+    "openai": ("OPENAI_API_KEY",),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "local": ("HF_TOKEN",),
+}
+
+
+def get_platform_api_key(provider: str) -> str:
+    """Return the server-side platform API key for the given provider, or '' if unset."""
+    normalized = (provider or "").strip().lower()
+    for env_var in _PLATFORM_KEY_ENV_VARS.get(normalized, ()):
+        setting_val = getattr(settings, env_var.lower(), None)
+        if setting_val is not None:
+            raw = setting_val.get_secret_value() if hasattr(setting_val, "get_secret_value") else str(setting_val)
+            if raw.strip():
+                return raw.strip()
+        env_val = os.environ.get(env_var, "").strip()
+        if env_val:
+            return env_val
+    return ""
+
+
+def _has_platform_api_key(provider: str) -> bool:
+    """Return True if a platform-level API key is configured for the cloud provider."""
+    return bool(get_platform_api_key(provider))
+
+
+def evaluate_provider_readiness(
+    provider: str,
+    has_api_key: bool,
+    ollama_base_url: Optional[str] = None,
+    funding_mode: Optional[Union[FundingMode, str]] = None,
+) -> Dict[str, Any]:
+    """Compute non-secret readiness state for the configured LLM provider."""
+    normalized = (provider or "").strip().lower()
+    meta = _PROVIDER_MAP.get(normalized)
+    if not meta:
+        return {
+            "is_configured": False,
+            "missing_credentials": True,
+            "status_label": "Not Configured",
+            "status_reason": f"Unsupported provider: {provider}",
+        }
+
+    if meta.get("requires_api_key"):
+        if has_api_key:
+            return {
+                "is_configured": True,
+                "missing_credentials": False,
+                "status_label": "Ready",
+                "status_reason": None,
+            }
+        raw_mode = (
+            funding_mode.value
+            if isinstance(funding_mode, FundingMode)
+            else funding_mode
+        )
+        effective_mode = str(
+            raw_mode or resolve_funding_mode(provider=normalized, has_api_key=has_api_key).value
+        ).strip().lower()
+        if effective_mode == FundingMode.PLATFORM.value and _has_platform_api_key(normalized):
+            return {
+                "is_configured": True,
+                "missing_credentials": False,
+                "status_label": "Ready",
+                "status_reason": None,
+            }
+        return {
+            "is_configured": False,
+            "missing_credentials": True,
+            "status_label": "Missing API Key",
+            "status_reason": f"{meta['name']} API key is required. Configure credentials in Settings.",
+        }
+
+    if normalized == "ollama":
+        effective_url = (ollama_base_url or get_ollama_base_url() or "").strip()
+        if not effective_url or not is_safe_ollama_url(effective_url):
+            return {
+                "is_configured": False,
+                "missing_credentials": False,
+                "status_label": "Invalid URL",
+                "status_reason": "Ollama base URL is missing or disallowed.",
+            }
+
+    return {
+        "is_configured": True,
+        "missing_credentials": False,
+        "status_label": "Ready",
+        "status_reason": None,
+    }
 
 
 def _is_blocked_ip(ip: Union[ipaddress.IPv4Address, ipaddress.IPv6Address]) -> bool:
@@ -168,7 +263,7 @@ async def save_provider_setting(
 
     conn = get_db_connection()
     try:
-        cursor = conn.cursor()
+        cursor = get_guarded_cursor(conn)
         clear_key = api_key is not None and api_key.strip() == ""
         encrypted = encrypt_api_key(api_key) if (api_key is not None and not clear_key) else None
         target_ollama_url = ollama_base_url or get_ollama_base_url()
@@ -205,16 +300,26 @@ async def save_provider_setting(
         cursor.close()
 
         decrypted = decrypt_api_key(row[4]) if row[4] else ""
+        has_key = bool(decrypted)
+        funding_mode = resolve_funding_mode(provider=row[1], has_api_key=has_key).value
+        readiness = evaluate_provider_readiness(
+            provider=row[1],
+            has_api_key=has_key,
+            ollama_base_url=row[5],
+            funding_mode=funding_mode,
+        )
         return {
             "id": row[0],
             "provider": row[1],
             "selected_llm": row[2],
             "selected_embedding": row[3],
             "api_key_masked": mask_api_key(decrypted),
-            "has_api_key": bool(decrypted),
+            "has_api_key": has_key,
+            "funding_mode": funding_mode,
             "ollama_base_url": row[5],
             "is_active": row[6],
             "updated_at": row[7].isoformat() if row[7] else None,
+            **readiness,
         }
     finally:
         release_db_connection(conn)
@@ -224,7 +329,7 @@ def get_active_decrypted_api_key(org_id: Optional[str] = None) -> str:
     """Fetch and decrypt the API key for the active user_settings row (optionally scoped by org_id)."""
     conn = get_db_connection()
     try:
-        cursor = conn.cursor()
+        cursor = get_guarded_cursor(conn)
         if org_id:
             cursor.execute(
                 "SELECT encrypted_api_key FROM user_settings WHERE org_id = %s AND is_active = TRUE LIMIT 1",
@@ -245,7 +350,7 @@ def get_active_decrypted_api_key(org_id: Optional[str] = None) -> str:
 async def get_active_setting(org_id: Optional[str] = None) -> Dict[str, Any]:
     conn = get_db_connection()
     try:
-        cursor = conn.cursor()
+        cursor = get_guarded_cursor(conn)
         if org_id:
             cursor.execute(
                 "SELECT id, provider, selected_llm, selected_embedding, encrypted_api_key, ollama_base_url, is_active, updated_at FROM user_settings WHERE org_id = %s AND is_active = TRUE LIMIT 1",
@@ -259,6 +364,14 @@ async def get_active_setting(org_id: Optional[str] = None) -> Dict[str, Any]:
         cursor.close()
 
         if not row:
+            default_ollama_url = get_ollama_base_url()
+            funding_mode = resolve_funding_mode(provider="local", has_api_key=False).value
+            readiness = evaluate_provider_readiness(
+                provider="local",
+                has_api_key=False,
+                ollama_base_url=default_ollama_url,
+                funding_mode=funding_mode,
+            )
             return {
                 "id": 0,
                 "provider": "local",
@@ -266,45 +379,34 @@ async def get_active_setting(org_id: Optional[str] = None) -> Dict[str, Any]:
                 "selected_embedding": "sentence-transformers/all-mpnet-base-v2",
                 "api_key_masked": "",
                 "has_api_key": False,
-                "ollama_base_url": get_ollama_base_url(),
+                "funding_mode": funding_mode,
+                "ollama_base_url": default_ollama_url,
                 "is_active": True,
                 "updated_at": None,
+                **readiness,
             }
 
         decrypted = decrypt_api_key(row[4]) if row[4] else ""
+        has_key = bool(decrypted)
+        funding_mode = resolve_funding_mode(provider=row[1], has_api_key=has_key).value
+        readiness = evaluate_provider_readiness(
+            provider=row[1],
+            has_api_key=has_key,
+            ollama_base_url=row[5],
+            funding_mode=funding_mode,
+        )
         return {
             "id": row[0],
             "provider": row[1],
             "selected_llm": row[2],
             "selected_embedding": row[3],
             "api_key_masked": mask_api_key(decrypted),
-            "has_api_key": bool(decrypted),
+            "has_api_key": has_key,
+            "funding_mode": funding_mode,
             "ollama_base_url": row[5],
             "is_active": row[6],
             "updated_at": row[7].isoformat() if row[7] else None,
+            **readiness,
         }
-    finally:
-        release_db_connection(conn)
-
-
-def get_active_decrypted_api_key(org_id: Optional[str] = None) -> str:
-    """Fetch and decrypt the API key for the active user_settings row (optionally scoped by org_id)."""
-    conn = get_db_connection()
-    try:
-        cursor = conn.cursor()
-        if org_id:
-            cursor.execute(
-                "SELECT encrypted_api_key FROM user_settings WHERE org_id = %s AND is_active = TRUE LIMIT 1",
-                (str(org_id),),
-            )
-        else:
-            cursor.execute(
-                "SELECT encrypted_api_key FROM user_settings WHERE is_active = TRUE LIMIT 1"
-            )
-        row = cursor.fetchone()
-        cursor.close()
-        if not row or not row[0]:
-            return ""
-        return decrypt_api_key(row[0])
     finally:
         release_db_connection(conn)

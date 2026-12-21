@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, EmailStr
 
 from src.backend.app.routes.auth import get_current_user, require_admin
+from src.backend.app.services.circuit_breaker import CircuitOpenError
 from src.backend.app.services.orgs import (
     accept_invitation_by_id,
     accept_invitation_by_token,
@@ -47,6 +48,8 @@ async def create_new_organization(
         return {"organization": org}
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
+    except (CircuitOpenError, HTTPException):
+        raise
     except Exception as exc:
         if "unique" in str(exc).lower():
             raise HTTPException(status_code=409, detail="An organization with that slug already exists.")

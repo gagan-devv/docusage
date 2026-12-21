@@ -5,7 +5,6 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from src.backend.app.services.policies import ensure_default_policies_seeded
 from src.backend.app.services.rbac import CurrentUser
 from src.backend.app.utils.db import get_db_connection, release_db_connection
 
@@ -110,7 +109,6 @@ async def create_organization(user_id: str, name: str, slug: Optional[str] = Non
             """,
             (org_id, user_id, partner_role_id),
         )
-        ensure_default_policies_seeded(cursor, org_id=org_id)
         conn.commit()
         cursor.close()
         return {

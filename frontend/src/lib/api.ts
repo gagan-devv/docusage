@@ -24,8 +24,66 @@ const ACTIVE_ORG_STORAGE_KEY = "docusage_active_org_id";
 type TokenGetter = () => Promise<string | null>;
 let authTokenGetter: TokenGetter | null = null;
 
+const AUTH_READY_TIMEOUT_MS =
+  typeof process !== "undefined" && process.env.NODE_ENV === "test" ? 150 : 4000;
+
+let authReadyResolved = false;
+let authUnavailable = false;
+let resolveAuthReady: (() => void) | null = null;
+let authReadyPromise: Promise<void> = createAuthReadyPromise();
+
+function createAuthReadyPromise(): Promise<void> {
+  authReadyResolved = false;
+  return new Promise<void>((resolve) => {
+    resolveAuthReady = () => {
+      authReadyResolved = true;
+      resolve();
+    };
+  });
+}
+
+export function resetAuthTokenReadiness(): void {
+  authTokenGetter = null;
+  if (authUnavailable) {
+    return;
+  }
+  if (authReadyResolved) {
+    authReadyPromise = createAuthReadyPromise();
+  }
+}
+
 export function setAuthTokenGetter(getter: TokenGetter | null): void {
   authTokenGetter = getter;
+  if (getter) {
+    authUnavailable = false;
+    resolveAuthReady?.();
+  } else {
+    authUnavailable = false;
+    resetAuthTokenReadiness();
+  }
+}
+
+async function waitForAuthReady(): Promise<void> {
+  if (typeof window === "undefined" || authReadyResolved || authUnavailable) {
+    return;
+  }
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      authReadyPromise,
+      new Promise<void>((resolve) => {
+        timerId = setTimeout(() => {
+          authUnavailable = true;
+          resolveAuthReady?.();
+          resolve();
+        }, AUTH_READY_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    if (timerId !== undefined) {
+      clearTimeout(timerId);
+    }
+  }
 }
 
 export function getActiveOrgId(): string | null {
@@ -43,6 +101,7 @@ export function setActiveOrgId(orgId: string | null): void {
 }
 
 async function getRequestHeaders(): Promise<Record<string, string>> {
+  await waitForAuthReady();
   const headers: Record<string, string> = {};
   if (authTokenGetter) {
     try {
@@ -70,15 +129,21 @@ async function parseErrorDetail(response: Response): Promise<string> {
   return errorDetail;
 }
 
-async function fetchJson<T>(path: string, options?: RequestInit): Promise<T> {
+interface FetchJsonOptions extends RequestInit {
+  /** Bypass Clerk auth readiness and Authorization/X-Org-Id headers for public endpoints. */
+  skipAuth?: boolean;
+}
+
+async function fetchJson<T>(path: string, options?: FetchJsonOptions): Promise<T> {
+  const { skipAuth, ...fetchOptions } = options ?? {};
   const url = `${API_BASE}${path}`;
-  const authHeaders = await getRequestHeaders();
+  const authHeaders = skipAuth ? {} : await getRequestHeaders();
   const response = await fetch(url, {
-    ...options,
+    ...fetchOptions,
     headers: {
       "Content-Type": "application/json",
       ...authHeaders,
-      ...(options?.headers || {}),
+      ...(fetchOptions.headers || {}),
     },
   });
 
@@ -96,7 +161,7 @@ async function fetchJson<T>(path: string, options?: RequestInit): Promise<T> {
 export const api = {
   // System Health
   async getHealth(): Promise<{ status: string; service: string }> {
-    return fetchJson("/health");
+    return fetchJson("/health", { skipAuth: true });
   },
 
   // Authentication & Profile
@@ -157,7 +222,7 @@ export const api = {
   },
 
   async previewInvitation(token: string): Promise<{ invitation: OrgInvitation }> {
-    return fetchJson(`/invitations/${encodeURIComponent(token)}`);
+    return fetchJson(`/invitations/${encodeURIComponent(token)}`, { skipAuth: true });
   },
 
   async acceptInvitationByToken(token: string): Promise<{ org_id: string; org_name: string; role_name: string }> {
@@ -199,6 +264,10 @@ export const api = {
 
   async deleteContract(id: string | number): Promise<void> {
     return fetchJson(`/contracts/${id}`, { method: "DELETE" });
+  },
+
+  async retryIngestion(id: string | number): Promise<Contract> {
+    return fetchJson(`/contracts/${id}/retry-ingestion`, { method: "POST" });
   },
 
   async getTaskStatus(taskId: string): Promise<{ task_id: string; status: string; ready: boolean }> {

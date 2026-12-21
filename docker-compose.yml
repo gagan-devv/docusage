@@ -8,8 +8,14 @@ services:
       - "127.0.0.1:8000:8000"
     env_file:
       - .env
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-yourpassword}
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:-yourpassword}@redis:6379/0
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:-yourpassword}@redis:6379/0
+      QA_AUTH_BYPASS: ${QA_AUTH_BYPASS:-0}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
     volumes:
-      - ./data:/app/data
+      - contract-data:/app/data
       - ./backend/src:/app/src
     depends_on:
       postgres:
@@ -31,8 +37,12 @@ services:
     command: celery -A src.backend.worker.celery_app worker -B -s /tmp/celerybeat-schedule --without-gossip --without-mingle --without-heartbeat --loglevel=info
     env_file:
       - .env
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-yourpassword}
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:-yourpassword}@redis:6379/0
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:-yourpassword}@redis:6379/0
     volumes:
-      - ./data:/app/data
+      - contract-data:/app/data
       - ./backend/src:/app/src
     depends_on:
       backend:
@@ -51,12 +61,15 @@ services:
         NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
         NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY:-}
         CLERK_SECRET_KEY: ${CLERK_SECRET_KEY:-}
+        NEXT_PUBLIC_QA_AUTH_BYPASS: ${NEXT_PUBLIC_QA_AUTH_BYPASS:-0}
     ports:
       - "3000:3000"
     environment:
       - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-http://localhost:8000}
       - NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY:-}
       - CLERK_SECRET_KEY=${CLERK_SECRET_KEY:-}
+      - NEXT_PUBLIC_QA_AUTH_BYPASS=${NEXT_PUBLIC_QA_AUTH_BYPASS:-0}
+      - ENVIRONMENT=${ENVIRONMENT:-development}
     depends_on:
       backend:
         condition: service_healthy
@@ -89,3 +102,4 @@ services:
 
 volumes:
   postgres-data:
+  contract-data:

@@ -1,9 +1,10 @@
 import json
 import logging
 import os
-from typing import Any
+from typing import Any, Optional
 from src.backend.worker.celery_app import celery_app
 from src.backend.app.config import settings
+from src.backend.app.services.contracts import execute_ingestion_status_update
 from src.backend.app.services.storage import (
     StorageTransientError,
     materialize_contract_for_reading,
@@ -17,11 +18,21 @@ from src.backend.app.utils.db import get_db_connection, release_db_connection
 
 logger = logging.getLogger("docusage.worker")
 
-def _update_ingestion_status(cursor: Any, contract_id: Any, status: str) -> None:
-    cursor.execute(
-        "UPDATE contracts SET ingestion_status = %s WHERE id = %s",
-        (status, str(contract_id)),
-    )
+
+def _mark_processing(contract_id: Any) -> None:
+    """Persist ingestion_status='processing' and clear stale errors before work begins."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        execute_ingestion_status_update(cursor, contract_id, "processing", ingestion_error=None)
+        conn.commit()
+        cursor.close()
+    except Exception as status_err:
+        logger.debug("Could not mark ingestion_status='processing' for %s: %s", contract_id, status_err)
+    finally:
+        if conn is not None:
+            release_db_connection(conn)
 
 
 def _resolve_contract_org_id(contract_id: Any) -> str | None:
@@ -57,6 +68,7 @@ def ingest_contract_with_parents(
     """
     conn = None
     try:
+        _mark_processing(contract_id)
         with materialize_contract_for_reading(file_path) as target_path:
             pages = read_document_pages(target_path)
 
@@ -110,7 +122,7 @@ def ingest_contract_with_parents(
         if not child_chunks:
             conn = get_db_connection()
             cursor = conn.cursor()
-            _update_ingestion_status(cursor, contract_id, "completed")
+            execute_ingestion_status_update(cursor, contract_id, "completed")
             conn.commit()
             cursor.close()
             return 0
@@ -180,19 +192,20 @@ def ingest_contract_with_parents(
                 ),
             )
 
-        _update_ingestion_status(cursor, contract_id, "completed")
+        execute_ingestion_status_update(cursor, contract_id, "completed")
         conn.commit()
         cursor.close()
         return len(child_chunks)
     except Exception as e:
         logger.error(f"Ingestion failed for contract {contract_id}: {e}")
+        error_message = str(e).strip() or type(e).__name__
         try:
             if conn is None:
                 conn = get_db_connection()
             else:
                 conn.rollback()
             err_cursor = conn.cursor()
-            _update_ingestion_status(err_cursor, contract_id, "failed")
+            execute_ingestion_status_update(err_cursor, contract_id, "failed", ingestion_error=error_message)
             conn.commit()
             err_cursor.close()
         except Exception as status_err:

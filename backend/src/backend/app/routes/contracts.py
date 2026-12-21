@@ -10,10 +10,15 @@ from src.backend.app.services.storage import (
     store_contract_file,
 )
 from src.backend.app.models.contracts import ContractCreate, ContractResponse, EvalResponse
-from src.backend.app.routes.auth import get_current_user, get_accessible_contract_id, get_admin_contract_id
+from src.backend.app.routes.auth import (
+    get_current_user,
+    get_accessible_contract_id,
+    get_editable_contract_id,
+    get_admin_contract_id,
+)
 from src.backend.app.services.rbac import CurrentUser, check_contract_access
 from src.backend.app.utils.db import get_db_connection, release_db_connection
-from typing import List, Optional, Literal
+from typing import Any, List, Optional, Literal
 from pydantic import BaseModel
 from src.backend.agents.analyzer import (
     ContractAnalysisEngine,
@@ -23,6 +28,8 @@ from src.backend.agents.analyzer import (
     ThreadNotFoundError,
 )
 from src.backend.agents.checkpointer import CheckpointStoreError
+from src.backend.app.services.circuit_breaker import CircuitOpenError
+from src.backend.app.services.rate_limiter import RateLimitExceededError
 import asyncio
 import re
 import tempfile
@@ -43,6 +50,43 @@ def _validate_thread_id(thread_id: Optional[str]) -> str:
     if not _THREAD_ID_RE.match(thread_id):
         raise HTTPException(status_code=400, detail="Invalid thread_id format")
     return thread_id
+
+
+def _rate_limit_response(
+    exc: RateLimitExceededError,
+    thread_id: str,
+    contract_id: Any,
+    policy_id: Optional[int] = None,
+) -> JSONResponse:
+    """Return HTTP 429 with Retry-After and Package A's canonical failed shape."""
+    return JSONResponse(
+        status_code=429,
+        headers={"Retry-After": str(exc.retry_after_seconds)},
+        content={
+            "thread_id": thread_id,
+            "status": "FAILED",
+            "is_interrupted": False,
+            "awaiting_human_decision": False,
+            "failure_reason": str(exc),
+            "error_code": exc.error_code,
+            "retry_after_seconds": exc.retry_after_seconds,
+            "available_at": exc.available_at,
+            "funding_mode": exc.funding_mode,
+            "next_step": [],
+            "state": {
+                "contract_id": contract_id,
+                "policy_id": policy_id,
+                "thread_id": thread_id,
+                "status": "FAILED",
+                "failure_reason": str(exc),
+                "error_code": exc.error_code,
+                "risk_score": None,
+                "compliance_score": None,
+                "awaiting_human_decision": False,
+                "funding_mode": exc.funding_mode,
+            },
+        },
+    )
 
 
 def get_analysis_engine(request: Request) -> ContractAnalysisEngine:
@@ -66,6 +110,8 @@ def _lookup_thread_record(thread_id: str) -> Optional[dict]:
         if row:
             return {"contract_id": str(row[0]), "org_id": str(row[1]), "status": row[2]}
         return None
+    except (CircuitOpenError, HTTPException):
+        raise
     except Exception as exc:
         raise CheckpointStoreError(f"Thread metadata store unavailable: {exc}") from exc
     finally:
@@ -88,6 +134,8 @@ def _lock_and_fetch_thread_for_review(thread_id: str) -> Optional[dict]:
         if row:
             return {"contract_id": str(row[0]), "org_id": str(row[1]), "status": row[2]}
         return None
+    except (CircuitOpenError, HTTPException):
+        raise
     except Exception as exc:
         if conn is not None:
             try:
@@ -106,6 +154,54 @@ UPLOAD_CHUNK_SIZE = 64 * 1024  # 64 KB
 class HumanReviewRequest(BaseModel):
     action: Literal["approve", "reject", "revise"]
     feedback: Optional[str] = None
+
+async def _enqueue_or_run_ingestion(contract_id: str, file_path: str) -> tuple[Optional[str], str]:
+    """Enqueue Celery ingestion task, falling back to synchronous ingestion if broker is unavailable."""
+    from src.backend.app.services.contracts import update_contract_ingestion_state
+
+    # Persist 'queued' before enqueueing so a fast worker's 'processing' state cannot be overwritten.
+    await update_contract_ingestion_state(
+        contract_id,
+        ingestion_status="queued",
+        task_id=None,
+        ingestion_error=None,
+    )
+
+    try:
+        from src.backend.worker.tasks import ingest_contract_task
+        async_result = ingest_contract_task.delay(contract_id, file_path)
+        task_id = getattr(async_result, "id", None)
+        return task_id, "queued"
+    except Exception:
+        try:
+            from src.backend.worker.tasks import ingest_contract
+            ingest_contract(contract_id, file_path)
+            ingestion_status = "completed"
+            await update_contract_ingestion_state(
+                contract_id,
+                ingestion_status=ingestion_status,
+                task_id=None,
+                ingestion_error=None,
+            )
+            return None, ingestion_status
+        except (CircuitOpenError, HTTPException):
+            raise
+        except Exception as exc:
+            err_msg = str(exc).strip() or type(exc).__name__
+            try:
+                await update_contract_ingestion_state(
+                    contract_id,
+                    ingestion_status="failed",
+                    task_id=None,
+                    ingestion_error=err_msg,
+                )
+            except Exception:
+                pass
+            raise HTTPException(
+                status_code=503,
+                detail="Contract ingestion service unavailable",
+            )
+
 
 @router.post("/upload", response_model=ContractResponse)
 async def upload_contract(file: UploadFile = File(...), user: CurrentUser = Depends(get_current_user)):
@@ -171,33 +267,11 @@ async def upload_contract(file: UploadFile = File(...), user: CurrentUser = Depe
         task_id=None,
     )
 
-    from src.backend.app.services.contracts import update_contract_ingestion_state
-    task_id = None
-    ingestion_status = "pending"
-    try:
-        from src.backend.worker.tasks import ingest_contract_task
-        async_result = ingest_contract_task.delay(contract.id, file_path)
-        task_id = getattr(async_result, "id", None)
-        ingestion_status = "queued"
-        await update_contract_ingestion_state(contract.id, ingestion_status=ingestion_status, task_id=task_id)
-    except Exception:
-        try:
-            from src.backend.worker.tasks import ingest_contract
-            ingest_contract(contract.id, file_path)
-            ingestion_status = "completed"
-            await update_contract_ingestion_state(contract.id, ingestion_status=ingestion_status, task_id=None)
-        except Exception:
-            try:
-                await update_contract_ingestion_state(contract.id, ingestion_status="failed", task_id=None)
-            except Exception:
-                pass
-            raise HTTPException(
-                status_code=503,
-                detail="Contract ingestion service unavailable",
-            )
+    task_id, ingestion_status = await _enqueue_or_run_ingestion(contract.id, file_path)
 
     contract.task_id = task_id
     contract.ingestion_status = ingestion_status
+    contract.ingestion_error = None
     return contract
 
 @router.get("/", response_model=List[ContractResponse])
@@ -238,6 +312,31 @@ async def get_contract_by_id(contract_id: str = Depends(get_accessible_contract_
     contract = await get_contract(contract_id)
     if not contract:
         raise HTTPException(status_code=404, detail="Contract not found")
+    return contract
+
+
+@router.post("/{contract_id}/retry-ingestion", response_model=ContractResponse)
+async def retry_contract_ingestion(contract_id: str = Depends(get_editable_contract_id)):
+    contract = await get_contract(contract_id)
+    if not contract:
+        raise HTTPException(status_code=404, detail="Contract not found")
+
+    if contract.ingestion_status in {"queued", "processing"}:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Contract ingestion is already {contract.ingestion_status}",
+        )
+
+    task_id, ingestion_status = await _enqueue_or_run_ingestion(contract.id, contract.file_path)
+
+    updated = await get_contract(contract.id)
+    if updated:
+        return updated
+
+    contract.task_id = task_id
+    contract.ingestion_status = ingestion_status
+    contract.ingestion_error = None
+    contract.metadata = {k: v for k, v in (contract.metadata or {}).items() if k != "ingestion_error"}
     return contract
 
 @router.get("/{contract_id}/download")
@@ -322,6 +421,8 @@ async def start_graph_analysis(
         )
     except (ContractNotFoundError, PolicyNotFoundError) as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except RateLimitExceededError as exc:
+        return _rate_limit_response(exc, thread_id=session_id, contract_id=contract_id, policy_id=policy_id)
     except CheckpointStoreError as exc:
         return JSONResponse(
             status_code=503,
@@ -389,6 +490,9 @@ async def submit_graph_review(
         raise HTTPException(status_code=409, detail=str(exc))
     except (ThreadNotFoundError, ValueError) as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except RateLimitExceededError as exc:
+        fallback_contract_id = record["contract_id"] if record else ""
+        return _rate_limit_response(exc, thread_id=thread_id, contract_id=fallback_contract_id)
     except CheckpointStoreError as exc:
         return JSONResponse(
             status_code=503,
@@ -415,6 +519,8 @@ async def analyze_contract(
         )
     except (ContractNotFoundError, PolicyNotFoundError) as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except RateLimitExceededError as exc:
+        return _rate_limit_response(exc, thread_id=session_id, contract_id=contract_id, policy_id=policy_id)
     except CheckpointStoreError as exc:
         return JSONResponse(
             status_code=503,

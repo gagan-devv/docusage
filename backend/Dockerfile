@@ -35,7 +35,8 @@ ENV PATH="/opt/venv/bin:$PATH" \
 COPY --from=builder /opt/venv /opt/venv
 
 # Create non-root user and copy application source
-RUN groupadd --system appuser && useradd --system --gid appuser --create-home appuser
+RUN groupadd --system appuser && useradd --system --gid appuser --create-home appuser \
+    && mkdir -p /app/data/contracts && chown -R appuser:appuser /app/data
 COPY --chown=appuser:appuser . .
 
 USER appuser

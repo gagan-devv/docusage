@@ -458,3 +458,61 @@ def test_refinement_preserves_prior_waivers_updates_citations_handles_max_iterat
         assert s4["is_interrupted"] is False
         assert s4["state"]["status"] == "WAIVED_BY_COUNSEL"
         assert s4["state"]["counsel_notes"] == "All deviations waived."
+
+
+def test_canonical_status_shape_and_fail_closed_error_propagation():
+    """Verify canonical status/error shape on retrieval failure, empty findings, and human review."""
+    cid = str(uuid.uuid4())
+    engine = ContractAnalysisEngine(checkpointer=MemorySaver())
+
+    # 1. Retrieval failure -> FAILED, risk_score=None, compliance_score=None, RETRIEVAL_ERROR, awaiting_human_decision=False
+    with (
+        patch("src.backend.agents.analyzer.settings.enable_multi_vector", False),
+        patch("src.backend.agents.analyzer.fetch_policy_rules", return_value=[{"name": "Cap", "query": "cap", "threshold": 0.5}]),
+        patch("src.backend.agents.analyzer.fetch_contract_metadata", return_value={"contract_id": cid, "name": "MSA.pdf", "metadata": {}}),
+        patch("src.backend.agents.analyzer.retrieve_relevant_chunks_with_metadata", side_effect=RuntimeError("pgvector down")),
+        patch("src.backend.agents.analyzer.persist_thread_state"),
+    ):
+        res = engine.start_review(contract_id=cid, policy_id=1, thread_id="fail-retrieval-1")
+
+    assert res["status"] == "FAILED"
+    assert res["is_interrupted"] is False
+    assert res["awaiting_human_decision"] is False
+    assert res["error_code"] == "RETRIEVAL_ERROR"
+    assert "pgvector down" in (res["failure_reason"] or "")
+    assert res["state"]["status"] == "FAILED"
+    assert res["state"]["risk_score"] is None
+    assert res["state"]["compliance_score"] is None
+    assert res["state"]["awaiting_human_decision"] is False
+    assert res["state"]["error_code"] == "RETRIEVAL_ERROR"
+    assert "pgvector down" in (res["state"]["failure_reason"] or "")
+
+    # 2. Empty findings (0 findings) must fail closed, never report compliance 100%
+    with (
+        patch("src.backend.agents.analyzer.fetch_policy_rules", return_value=[{"name": "Cap", "query": "cap", "threshold": 0.5}]),
+        patch("src.backend.agents.analyzer.fetch_contract_metadata", return_value={"contract_id": cid, "name": "MSA.pdf", "metadata": {}}),
+        patch("src.backend.agents.analyzer.retrieve_relevant_chunks_with_metadata", return_value=[{"id": 1, "text": "Clause"}]),
+        patch("src.backend.agents.analyzer.execute_crag_audit_pipeline", new_callable=AsyncMock, return_value=[]),
+        patch("src.backend.agents.analyzer.persist_thread_state"),
+    ):
+        empty_res = engine.start_review(contract_id=cid, policy_id=1, thread_id="empty-findings-1")
+
+    assert empty_res["status"] == "FAILED"
+    assert empty_res["awaiting_human_decision"] is False
+    assert empty_res["state"]["risk_score"] is None
+    assert empty_res["state"]["compliance_score"] is None
+    assert empty_res["error_code"] == "AUDIT_ERROR"
+
+    # 3. Valid deviation -> AWAITING_HUMAN_DECISION with awaiting_human_decision=True
+    p1, p2, p3, p4, p5, p6, p7 = _mock_graph_io(cid)
+    with p1, p2, p3, p4, p5, p6, p7:
+        pause_res = engine.start_review(contract_id=cid, policy_id=1, thread_id="awaiting-human-1")
+
+    assert pause_res["status"] == "AWAITING_HUMAN_DECISION"
+    assert pause_res["is_interrupted"] is True
+    assert pause_res["awaiting_human_decision"] is True
+    assert pause_res["failure_reason"] is None
+    assert pause_res["error_code"] is None
+    assert pause_res["state"]["awaiting_human_decision"] is True
+    assert pause_res["state"]["risk_score"] is not None
+    assert pause_res["state"]["compliance_score"] is not None

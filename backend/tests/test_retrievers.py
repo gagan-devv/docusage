@@ -11,6 +11,7 @@ from src.backend.app.services import multi_vector_retriever as mv_mod
 from src.backend.app.services import rag as rag_mod
 from src.backend.app.services.rag import (
     RetrievalError,
+    decode_pgvector,
     retrieve_relevant_chunks_with_metadata,
     retrieve_relevant_clauses,
 )
@@ -73,6 +74,7 @@ def test_retrievers_decode_pgvector_strings_and_arrays_and_raise_on_db_error(
     monkeypatch.setattr(rag_mod, "get_db_connection", lambda: conn)
     monkeypatch.setattr(rag_mod, "release_db_connection", lambda c: None)
     monkeypatch.setattr(rag_mod, "get_embedding_model", lambda: embedder)
+    monkeypatch.setattr(rag_mod, "get_active_embedding_model", lambda org_id=None: "local:all-mpnet-base-v2")
 
     chunks = retrieve_relevant_chunks_with_metadata(query, contract_id, top_k=3)
     assert len(chunks) == 3
@@ -233,3 +235,28 @@ async def test_multi_vector_retriever_requires_contract_id_preserves_rrf_order_a
     assert str(fused_ids[0]) == str(shared_uuid)
     assert str(fused_ids[1]) == "42"
     assert str(fused_ids[2]) == str(mv_only_uuid)
+
+
+def test_decode_pgvector_accepts_vector_objects() -> None:
+    """decode_pgvector supports pgvector Vector-like objects with .to_numpy() or .to_list()."""
+    class FakeVectorNumpy:
+        def to_numpy(self):
+            return np.array([0.25, 0.5, 0.75], dtype=np.float64)
+
+    class FakeVectorList:
+        def to_list(self):
+            return [1.0, 2.0, 3.0]
+
+    vec_np = decode_pgvector(FakeVectorNumpy())
+    assert isinstance(vec_np, np.ndarray)
+    assert vec_np.dtype == np.float32
+    assert np.allclose(vec_np, np.array([0.25, 0.5, 0.75], dtype=np.float32))
+
+    vec_list = decode_pgvector(FakeVectorList())
+    assert isinstance(vec_list, np.ndarray)
+    assert vec_list.dtype == np.float32
+    assert np.allclose(vec_list, np.array([1.0, 2.0, 3.0], dtype=np.float32))
+
+    assert decode_pgvector(None) is None
+    assert np.allclose(decode_pgvector(b"[0.1, 0.2]"), np.array([0.1, 0.2], dtype=np.float32))
+    assert np.allclose(decode_pgvector(memoryview(b"[0.3, 0.4]")), np.array([0.3, 0.4], dtype=np.float32))

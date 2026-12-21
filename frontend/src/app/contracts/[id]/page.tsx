@@ -7,12 +7,57 @@ import { DocumentViewer } from "@/components/reviewer/DocumentViewer";
 import { PolicyInspector } from "@/components/reviewer/PolicyInspector";
 import { DecisionDock } from "@/components/reviewer/DecisionDock";
 import { api } from "@/lib/api";
-import { Contract, Policy, GraphState, ContractClause, ClauseHighlight } from "@/types";
-import { ArrowLeft, UserPlus, ShieldCheck, Download, FileText, FileCode } from "lucide-react";
+import { Contract, Policy, GraphState, AnalysisSession, ContractClause, ClauseHighlight, UserSetting } from "@/types";
+import { ArrowLeft, UserPlus, ShieldCheck, Download, FileText, FileCode, RotateCw } from "lucide-react";
 import Link from "next/link";
 import { AccessGrantModal } from "@/components/contracts/AccessGrantModal";
+import { IngestionStatusBadge } from "@/components/contracts/ContractTable";
 
 type ReviewerViewTab = "document" | "inspector";
+
+function normalizeSessionState(session: AnalysisSession): GraphState {
+  const state = session.state;
+  return {
+    ...state,
+    status: state?.status || session.status || "INITIALIZING",
+    failure_reason: state?.failure_reason ?? session.failure_reason ?? null,
+    error_code: state?.error_code ?? session.error_code ?? null,
+    awaiting_human_decision:
+      session.awaiting_human_decision ?? state?.awaiting_human_decision ?? false,
+  };
+}
+
+function isSessionAwaitingHumanDecision(state: GraphState): boolean {
+  if (state.status === "FAILED" || Boolean(state.failure_reason || state.error)) {
+    return false;
+  }
+  if (
+    state.status === "APPROVED_BY_LEGAL" ||
+    state.status === "REJECTED_BY_LEGAL" ||
+    state.status === "AUTO_COMPLETED"
+  ) {
+    return false;
+  }
+  return Boolean(state.awaiting_human_decision);
+}
+
+function pruneStaleThreadKeys(contractId: string, validPolicies: Policy[]) {
+  if (typeof window === "undefined" || !contractId) return;
+  const prefix = `docusage_thread_${contractId}_pol`;
+  const validIds = new Set(validPolicies.map((p) => p.id));
+  const keysToRemove: string[] = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i);
+    if (key && key.startsWith(prefix)) {
+      const polIdStr = key.slice(prefix.length);
+      const polId = Number(polIdStr);
+      if (!Number.isFinite(polId) || !validIds.has(polId)) {
+        keysToRemove.push(key);
+      }
+    }
+  }
+  keysToRemove.forEach((k) => localStorage.removeItem(k));
+}
 
 export default function ContractReviewPage() {
   const params = useParams();
@@ -28,13 +73,19 @@ export default function ContractReviewPage() {
   const [selectedPolicyId, setSelectedPolicyId] = useState<number | null>(null);
   const [policy, setPolicy] = useState<Policy | null>(null);
   const [graphState, setGraphState] = useState<GraphState | null>(null);
+  const [awaitingHumanDecision, setAwaitingHumanDecision] = useState<boolean>(false);
   const [threadId, setThreadId] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [selectedClauseId, setSelectedClauseId] = useState<string | null>(null);
   const [activeCitationQuote, setActiveCitationQuote] = useState<string | null>(null);
-  const [notice, setNotice] = useState<{ msg: string; type: "success" | "error" | "info" } | null>(null);
+  const [notice, setNotice] = useState<{
+    msg: string;
+    type: "success" | "error" | "info";
+    source?: "policy" | "contract" | "graph" | "action";
+  } | null>(null);
   const [isGrantModalOpen, setIsGrantModalOpen] = useState(false);
   const [mobileTab, setMobileTab] = useState<ReviewerViewTab>("document");
+  const [retryingIngestion, setRetryingIngestion] = useState(false);
 
   const handleExportPdf = async () => {
     if (selectedPolicyId === null) return;
@@ -76,34 +127,49 @@ export default function ContractReviewPage() {
   };
 
   const [isPersonalWorkspace, setIsPersonalWorkspace] = useState(false);
+  const [activeSetting, setActiveSetting] = useState<UserSetting | null>(null);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
 
-  // Load policies and workspace mode
+  // Load policies, provider settings, and workspace mode
   useEffect(() => {
+    setPoliciesLoaded(false);
     api
       .getMe()
       .then((res) => setIsPersonalWorkspace(Boolean(res.user?.is_personal_workspace)))
       .catch(() => {});
     api
+      .getSettings()
+      .then((setting) => setActiveSetting(setting))
+      .catch(() => setActiveSetting(null))
+      .finally(() => setSettingsLoaded(true));
+    api
       .listPolicies()
       .then((pols: Policy[]) => {
-        if (pols && pols.length > 0) {
-          setPolicies(pols);
+        const list = Array.isArray(pols) ? pols : [];
+        pruneStaleThreadKeys(contractId, list);
+        if (list.length > 0) {
+          setPolicies(list);
           setSelectedPolicyId((prev) =>
-            prev !== null && pols.some((p) => p.id === prev) ? prev : pols[0].id
+            prev !== null && list.some((p) => p.id === prev) ? prev : list[0].id
           );
+          setNotice((prev) => (prev?.type === "error" && prev.source === "policy" ? null : prev));
         } else {
           setPolicies([]);
           setSelectedPolicyId(null);
+          setGraphState(null);
+          setAwaitingHumanDecision(false);
         }
       })
       .catch(() => {
         setPolicies([]);
         setSelectedPolicyId(null);
+        setGraphState(null);
+        setAwaitingHumanDecision(false);
       })
       .finally(() => {
         setPoliciesLoaded(true);
       });
-  }, []);
+  }, [contractId]);
 
   useEffect(() => {
     if (!contractId) return;
@@ -115,6 +181,8 @@ export default function ContractReviewPage() {
       .then((c) => {
         if (c && c.id) {
           setContract(c);
+          setContractError(null);
+          setNotice((prev) => (prev?.type === "error" && prev.source === "contract" ? null : prev));
         } else {
           setContract(null);
           setContractError("Contract not found.");
@@ -132,44 +200,128 @@ export default function ContractReviewPage() {
       .catch(() => setClauses([]));
   }, [contractId]);
 
+  const isProviderNotConfigured =
+    Boolean(
+      activeSetting &&
+        (activeSetting.missing_credentials || activeSetting.is_configured === false)
+    ) || graphState?.error_code === "PROVIDER_NOT_CONFIGURED";
+
+  const providerBlockedReason =
+    activeSetting?.status_reason ||
+    graphState?.failure_reason ||
+    "No LLM provider credentials configured. Configure a provider in Settings to run an audit.";
+
+  const contractIngestionStatus = contract?.ingestion_status?.toLowerCase();
+  useEffect(() => {
+    if (!contractId || (contractIngestionStatus !== "queued" && contractIngestionStatus !== "processing")) {
+      return;
+    }
+    const timer = setInterval(async () => {
+      try {
+        const refreshed = await api.getContract(contractId);
+        if (refreshed && refreshed.id) {
+          setContract(refreshed);
+          if (refreshed.ingestion_status === "completed") {
+            const cls = await api.getContractClauses(contractId).catch(() => []);
+            setClauses(cls || []);
+          }
+        }
+      } catch {
+        // Keep polling on transient errors
+      }
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [contractId, contractIngestionStatus]);
+
+  const handleRetryIngestion = async () => {
+    if (!contract) return;
+    setRetryingIngestion(true);
+    setNotice(null);
+    try {
+      const updated = await api.retryIngestion(contract.id);
+      setContract(updated);
+      setNotice({ msg: "Ingestion re-queued. Processing contract...", type: "info" });
+    } catch (err: any) {
+      setNotice({ msg: err?.message || "Failed to retry ingestion.", type: "error" });
+    } finally {
+      setRetryingIngestion(false);
+    }
+  };
+
   // 3. Start or resume LangGraph review session with selected policy
   useEffect(() => {
-    if (!contractId || !contract || selectedPolicyId === null) return;
+    if (!contractId || !contract || !policiesLoaded || selectedPolicyId === null || !settingsLoaded) return;
+    if (!policies.some((p) => p.id === selectedPolicyId)) return;
 
     const storageKey = `docusage_thread_${contractId}_pol${selectedPolicyId}`;
-    const savedThreadId =
+    const defaultThreadId = `contract-${contractId}-pol${selectedPolicyId}-session`;
+    const rawSavedThreadId =
       typeof window !== "undefined" ? localStorage.getItem(storageKey) : null;
-    const activeThreadId =
-      savedThreadId || `contract-${contractId}-pol${selectedPolicyId}-session`;
-    setThreadId(activeThreadId);
+    const polMatch = rawSavedThreadId?.match(/-pol(\d+)-/);
+    const isValidSaved =
+      Boolean(rawSavedThreadId?.trim()) &&
+      (!polMatch || Number(polMatch[1]) === selectedPolicyId);
+    if (rawSavedThreadId && !isValidSaved && typeof window !== "undefined") {
+      localStorage.removeItem(storageKey);
+    }
+    const savedThreadId = isValidSaved ? rawSavedThreadId : null;
+    const lookupThreadId = savedThreadId || defaultThreadId;
+    setThreadId(lookupThreadId);
 
     let cancelled = false;
     (async () => {
       try {
-        const existing = await api.getAnalysisState(activeThreadId);
-        if (!cancelled) {
-          setGraphState(existing.state);
+        const existing = await api.getAnalysisState(lookupThreadId);
+        const statePolicyId = existing?.state?.policy_id;
+        if (statePolicyId !== undefined && statePolicyId !== selectedPolicyId) {
+          if (typeof window !== "undefined") {
+            localStorage.removeItem(storageKey);
+          }
+        } else if (!cancelled) {
+          const normalized = normalizeSessionState(existing);
+          setGraphState(normalized);
+          setAwaitingHumanDecision(isSessionAwaitingHumanDecision(normalized));
           setThreadId(existing.thread_id);
+          setNotice((prev) => (prev?.type === "error" ? null : prev));
+          return;
         }
-        return;
       } catch {
-        // No existing thread yet; start a fresh analysis session
+        // No existing thread yet; clear stale saved thread id if any and start fresh
+        if (savedThreadId && typeof window !== "undefined") {
+          localStorage.removeItem(storageKey);
+        }
+      }
+
+      if (cancelled) return;
+      setThreadId(defaultThreadId);
+
+      if (
+        activeSetting &&
+        (activeSetting.missing_credentials || activeSetting.is_configured === false)
+      ) {
+        setAwaitingHumanDecision(false);
+        return;
       }
 
       try {
-        const res = await api.startAnalysis(contractId, selectedPolicyId, activeThreadId);
+        const res = await api.startAnalysis(contractId, selectedPolicyId, defaultThreadId);
         if (!cancelled) {
-          setGraphState(res.state);
+          const normalized = normalizeSessionState(res);
+          setGraphState(normalized);
+          setAwaitingHumanDecision(isSessionAwaitingHumanDecision(normalized));
           setThreadId(res.thread_id);
+          setNotice((prev) => (prev?.type === "error" ? null : prev));
           if (typeof window !== "undefined" && res.thread_id) {
             localStorage.setItem(storageKey, res.thread_id);
           }
         }
       } catch (err: any) {
         if (!cancelled) {
+          setAwaitingHumanDecision(false);
           setNotice({
             msg: err?.message || "Failed to initialize AI compliance analysis.",
             type: "error",
+            source: "graph",
           });
         }
       }
@@ -178,7 +330,7 @@ export default function ContractReviewPage() {
     return () => {
       cancelled = true;
     };
-  }, [contractId, contract, selectedPolicyId]);
+  }, [contractId, contract, policiesLoaded, policies, selectedPolicyId, settingsLoaded, activeSetting]);
 
   useEffect(() => {
     if (selectedPolicyId === null) {
@@ -196,7 +348,9 @@ export default function ContractReviewPage() {
 
     try {
       const res = await api.submitReview(threadId, action, feedback);
-      setGraphState(res.state);
+      const normalized = normalizeSessionState(res);
+      setGraphState(normalized);
+      setAwaitingHumanDecision(isSessionAwaitingHumanDecision(normalized));
 
       if (action === "approve") {
         setNotice({ msg: "Contract successfully approved and audit finalized.", type: "success" });
@@ -280,6 +434,7 @@ export default function ContractReviewPage() {
           </Link>
           <span className="text-foreground-muted">/</span>
           <span className="text-foreground font-semibold truncate max-w-[180px] sm:max-w-xs">{contract.name}</span>
+          {contract.ingestion_status && <IngestionStatusBadge status={contract.ingestion_status} />}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -292,6 +447,9 @@ export default function ContractReviewPage() {
                 value={selectedPolicyId ?? ""}
                 onChange={(e) => {
                   const val = e.target.value;
+                  setNotice((prev) => (prev?.type === "error" ? null : prev));
+                  setGraphState(null);
+                  setAwaitingHumanDecision(false);
                   setSelectedPolicyId(val ? Number(val) : null);
                 }}
                 aria-label="Select compliance policy"
@@ -352,6 +510,59 @@ export default function ContractReviewPage() {
           </button>
         </div>
       </div>
+
+      {/* Provider not configured banner */}
+      {isProviderNotConfigured && (
+        <div
+          data-testid="provider-not-configured-banner"
+          className="px-4 sm:px-6 py-2.5 border-b bg-rose-500/10 border-rose-500/20 text-rose-700 dark:text-rose-300 text-xs flex items-center justify-between gap-3"
+        >
+          <span className="font-mono">
+            LLM provider required before running or completing an audit: {providerBlockedReason}
+          </span>
+          <Link
+            href="/settings"
+            className="shrink-0 px-2.5 py-1 rounded bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/30 font-medium transition-colors"
+          >
+            Configure Provider
+          </Link>
+        </div>
+      )}
+
+      {/* Ingestion in-progress or failed banner */}
+      {contract.ingestion_status &&
+        ["queued", "processing", "failed"].includes(contract.ingestion_status.toLowerCase()) && (
+          <div
+            className={`px-4 sm:px-6 py-2.5 border-b text-xs flex items-center justify-between gap-3 ${
+              contract.ingestion_status.toLowerCase() === "failed"
+                ? "bg-rose-500/10 border-rose-500/20 text-rose-700 dark:text-rose-300"
+                : "bg-blue-500/10 border-blue-500/20 text-blue-700 dark:text-blue-300"
+            }`}
+          >
+            <span className="font-mono">
+              {contract.ingestion_status.toLowerCase() === "failed"
+                ? `Ingestion failed: ${
+                    contract.ingestion_error ||
+                    (contract.metadata?.ingestion_error as string | undefined) ||
+                    "Unknown error"
+                  }`
+                : contract.ingestion_status.toLowerCase() === "processing"
+                ? "Contract is currently being chunked and indexed..."
+                : "Contract is queued for ingestion..."}
+            </span>
+            {contract.ingestion_status.toLowerCase() === "failed" && (
+              <button
+                type="button"
+                onClick={handleRetryIngestion}
+                disabled={retryingIngestion}
+                className="shrink-0 inline-flex items-center space-x-1 px-2.5 py-1 rounded bg-rose-500/20 hover:bg-rose-500/30 disabled:opacity-50 border border-rose-500/30 font-medium transition-colors"
+              >
+                <RotateCw className={`w-3 h-3 ${retryingIngestion ? "animate-spin" : ""}`} />
+                <span>{retryingIngestion ? "Retrying..." : "Retry Ingestion"}</span>
+              </button>
+            )}
+          </div>
+        )}
 
       {/* Empty-policy prompt banner */}
       {policiesLoaded && policies.length === 0 && (
@@ -449,6 +660,8 @@ export default function ContractReviewPage() {
         onDecision={handleDecision}
         isSubmitting={isSubmitting}
         currentStatus={graphState?.status}
+        awaitingHumanDecision={awaitingHumanDecision}
+        failureReason={graphState?.failure_reason || graphState?.error}
       />
 
       <AccessGrantModal

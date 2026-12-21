@@ -292,7 +292,7 @@ export const Navbar: React.FC<NavbarProps> = ({ onOpenUpload }) => {
                 <span className="font-medium text-foreground truncate max-w-[120px]">
                   {user.name ? user.name.split(" ")[0] : "User"}
                 </span>
-                {!isPersonal && (
+                {!isPersonal && user.role && (
                   <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-surface text-amber-600 dark:text-amber-400 border border-border">
                     P{user.priority} • {user.role}
                   </span>

@@ -165,14 +165,6 @@ def _upsert_clerk_user_and_workspace(
     user_name = str(user_row[2] or "Workspace User")
     is_active = bool(user_row[3])
 
-    if is_active:
-        cursor.execute(
-            "SELECT 1 FROM organization_members WHERE user_id = %s LIMIT 1",
-            (user_id,),
-        )
-        if not cursor.fetchone():
-            _provision_personal_workspace(cursor, user_id, user_name)
-
     return user_id, user_email, user_name, is_active
 
 
@@ -242,7 +234,16 @@ async def resolve_or_provision_clerk_user(
         cursor.close()
 
         if not membership:
-            raise PermissionError("User has no active workspace membership")
+            return CurrentUser(
+                id=user_id,
+                email=user_email,
+                name=user_name,
+                org_id="",
+                role="",
+                priority=0,
+                is_admin=False,
+                is_personal_workspace=False,
+            )
 
         return CurrentUser(
             id=user_id,

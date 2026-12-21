@@ -31,6 +31,9 @@ jobs:
           DOCUSAGE_ENV: test
         run: pytest -c pytest.ini -m "not integration" -q
 
+      - name: Syntax-check deploy script
+        run: bash -n scripts/deploy_backend.sh
+
   frontend:
     name: Frontend Typecheck & Tests (Vitest)
     runs-on: ubuntu-latest
