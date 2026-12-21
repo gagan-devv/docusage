@@ -137,7 +137,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
         onClose();
       }, 1200);
     } catch (e: any) {
-      setStatusMsg({ text: e.message || "Failed to save settings.", type: "error" });
+      setStatusMsg({ text: e?.message || "Failed to save settings.", type: "error" });
     } finally {
       setIsSaving(false);
     }
@@ -214,6 +214,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
 
           {statusMsg && (
             <div
+              role={statusMsg.type === "error" ? "alert" : "status"}
               className={`p-3 rounded-md flex items-center space-x-2 text-xs ${
                 statusMsg.type === "success"
                   ? "bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400"
