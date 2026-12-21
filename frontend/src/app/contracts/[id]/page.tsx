@@ -683,7 +683,10 @@ export default function ContractReviewPage() {
         onDecision={handleDecision}
         isSubmitting={isSubmitting}
         currentStatus={graphState?.status}
-        awaitingHumanDecision={awaitingHumanDecision}
+        awaitingHumanDecision={
+          awaitingHumanDecision &&
+          !["queued", "processing", "failed"].includes((contract?.ingestion_status || "").toLowerCase())
+        }
         failureReason={graphState?.failure_reason || graphState?.error}
       />
 
