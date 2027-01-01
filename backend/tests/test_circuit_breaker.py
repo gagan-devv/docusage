@@ -673,3 +673,25 @@ def test_app_circuit_open_handler_and_auth_routes_return_503(monkeypatch):
     assert resp_profile.status_code == 503
     assert resp_profile.headers.get("Retry-After") == "5"
     assert resp_profile.json()["error_code"] == "CIRCUIT_OPEN"
+
+
+def test_circuit_breaker_cursor_does_not_retry_or_trip_on_unique_violation():
+    import psycopg2
+    from src.backend.app.utils.db import CircuitBreakerCursor
+
+    breaker = get_circuit_breaker("database")
+    breaker.reset()
+
+    raw_cursor = MagicMock()
+    raw_cursor.execute.side_effect = [
+        psycopg2.errors.UniqueViolation("duplicate key value violates unique constraint"),
+        psycopg2.errors.InFailedSqlTransaction("current transaction is aborted"),
+    ]
+    guarded = CircuitBreakerCursor(raw_cursor)
+
+    with pytest.raises(psycopg2.errors.UniqueViolation):
+        guarded.execute("INSERT INTO policies (org_id, name) VALUES (%s, %s)", ("org-1", "Dup"))
+
+    assert raw_cursor.execute.call_count == 1
+    assert breaker.state == CircuitState.CLOSED
+    assert breaker.failure_count == 0
