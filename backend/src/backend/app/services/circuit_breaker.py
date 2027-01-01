@@ -106,7 +106,7 @@ def is_non_retryable_error(exc: BaseException) -> bool:
             return True
 
     exc_name = type(exc).__name__
-    if exc_name in {
+    non_tripping_classes = {
         "ProgrammingError",
         "DataError",
         "IntegrityError",
@@ -116,7 +116,8 @@ def is_non_retryable_error(exc: BaseException) -> bool:
         "CredentialDecryptionError",
         "AuthenticationError",
         "AuthorizationError",
-    } or any(cls.__name__ == "PoolError" for cls in type(exc).__mro__):
+    }
+    if any(cls.__name__ in non_tripping_classes for cls in type(exc).__mro__):
         return True
 
     if exc_name in {"LLMUnavailableError", "EmbeddingError"}:
