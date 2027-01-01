@@ -48,6 +48,7 @@ describe("Package B — Reviewer Defaults, Notices & Package A State Wiring", ()
         file_path: "data/contracts/vendor.pdf",
         metadata: { size: 4096, pages: 4 },
         created_at: "2026-12-20T00:00:00Z",
+        ingestion_status: "completed",
       },
     });
     router.get("/contracts/c-pkgb-001/clauses", { status: 200, json: [] });
