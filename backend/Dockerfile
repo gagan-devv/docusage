@@ -36,7 +36,8 @@ COPY --from=builder /opt/venv /opt/venv
 
 # Create non-root user and copy application source
 RUN groupadd --system appuser && useradd --system --gid appuser --create-home appuser \
-    && mkdir -p /app/data/contracts && chown -R appuser:appuser /app/data
+    && mkdir -p /app/data/contracts /home/appuser/.cache/huggingface /home/appuser/.cache/torch \
+    && chown -R appuser:appuser /app/data /home/appuser/.cache
 COPY --chown=appuser:appuser . .
 
 USER appuser

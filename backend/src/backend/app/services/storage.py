@@ -88,11 +88,31 @@ def resolve_local_contract_path(file_path: str) -> Path:
     return target
 
 
+_PLACEHOLDER_VALUES = {
+    "your_cloudflare_account_id",
+    "your_r2_access_key_id",
+    "your_r2_secret_access_key",
+}
+
+
+def _is_configured_value(value: str) -> bool:
+    cleaned = value.strip()
+    if not cleaned:
+        return False
+    lowered = cleaned.lower()
+    if lowered in _PLACEHOLDER_VALUES or lowered.startswith("your_"):
+        return False
+    if cleaned.startswith("<") and cleaned.endswith(">"):
+        return False
+    return True
+
+
 def _resolve_r2_endpoint() -> str:
-    if settings.r2_endpoint_url.strip():
-        return settings.r2_endpoint_url.strip()
+    endpoint_url = settings.r2_endpoint_url.strip()
+    if _is_configured_value(endpoint_url):
+        return endpoint_url
     account_id = settings.r2_account_id.strip()
-    if account_id:
+    if _is_configured_value(account_id):
         return f"https://{account_id}.r2.cloudflarestorage.com"
     return ""
 
@@ -101,10 +121,29 @@ def is_r2_configured() -> bool:
     return (
         settings.storage_backend.strip().lower() == "r2"
         and bool(_resolve_r2_endpoint())
-        and bool(settings.r2_access_key_id.get_secret_value().strip())
-        and bool(settings.r2_secret_access_key.get_secret_value().strip())
-        and bool(settings.r2_bucket_name.strip())
+        and _is_configured_value(settings.r2_access_key_id.get_secret_value())
+        and _is_configured_value(settings.r2_secret_access_key.get_secret_value())
+        and _is_configured_value(settings.r2_bucket_name)
     )
+
+
+def validate_r2_production_config() -> None:
+    """Verify R2 configuration in production and log or raise when unconfigured."""
+    if (
+        settings.environment.strip().lower() == "production"
+        and settings.storage_backend.strip().lower() == "r2"
+        and not is_r2_configured()
+    ):
+        if not settings.r2_fallback_enabled:
+            logger.error(
+                "Cloudflare R2 is required in production when R2_FALLBACK_ENABLED=false, "
+                "but R2 credentials or endpoint are missing or set to placeholder values."
+            )
+            raise StorageError("Cloudflare R2 is not configured for production and fallback is disabled")
+        logger.warning(
+            "Production environment has STORAGE_BACKEND=r2 without valid R2 configuration; "
+            "falling back to local storage."
+        )
 
 
 def get_r2_client():
@@ -193,14 +232,19 @@ def store_contract_file(
                 raise StorageError(f"R2 upload failed and fallback is disabled: {exc}") from exc
             fallback_used = True
     elif r2_wanted:
+        validate_r2_production_config()
         if not settings.r2_fallback_enabled:
             raise StorageError("Cloudflare R2 is not configured and fallback is disabled")
         logger.warning("R2 not configured; falling back to local storage for %s", contract_id)
         fallback_used = True
 
-    os.makedirs(LOCAL_CONTRACTS_DIR, exist_ok=True)
-    local_rel_path = f"{LOCAL_CONTRACTS_DIR}/{contract_id}{ext}"
-    shutil.copyfile(temp_file_path, local_rel_path)
+    try:
+        os.makedirs(LOCAL_CONTRACTS_DIR, exist_ok=True)
+        local_rel_path = f"{LOCAL_CONTRACTS_DIR}/{contract_id}{ext}"
+        shutil.copyfile(temp_file_path, local_rel_path)
+    except OSError as exc:
+        logger.error("Local contract storage failed for %s: %s", contract_id, exc)
+        raise StorageError(f"Failed to store contract locally: {exc}") from exc
     return StorageResult(
         file_path=local_rel_path,
         backend="local",
