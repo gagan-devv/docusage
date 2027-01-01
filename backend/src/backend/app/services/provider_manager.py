@@ -410,3 +410,23 @@ async def get_active_setting(org_id: Optional[str] = None) -> Dict[str, Any]:
         }
     finally:
         release_db_connection(conn)
+
+
+async def delete_provider_settings(org_id: Optional[str] = None) -> int:
+    """Delete all stored provider settings and encrypted credentials for an org workspace."""
+    conn = get_db_connection()
+    try:
+        cursor = get_guarded_cursor(conn)
+        if org_id:
+            cursor.execute("DELETE FROM user_settings WHERE org_id = %s", (str(org_id),))
+        else:
+            cursor.execute("DELETE FROM user_settings WHERE org_id IS NULL")
+        deleted = getattr(cursor, "rowcount", 0) or 0
+        conn.commit()
+        cursor.close()
+        return deleted
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        release_db_connection(conn)

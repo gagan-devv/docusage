@@ -506,7 +506,7 @@ The FastAPI application exposes standard Prometheus exposition format telemetry:
 Docusage generates legal compliance certificates summarizing target agreement metadata, governed policy covenants, overall risk scores, and granular findings with exact quotes and section references—failing closed with HTTP `404` on missing contracts/policies and HTTP `422` (`AuditIncompleteError`) on un-ingested (`0` clauses) or un-audited contracts, while reading persisted HITL state from `contract_analysis_threads.last_result` without re-running CRAG or double-counting PDF/JSON metrics:
 - **Structured JSON (`GET /contracts/{id}/export?format=json`)**: Machine-readable JSON compliance envelope.
 - **ReportLab PDF (`GET /contracts/{id}/export?format=pdf`)**: Formatted document template with summary tables, deviation warning palettes, verbatim quotes, suggested redlines, and formal legal counsel arbitration sign-off blocks.
-- **Readiness Probe (`GET /health/ready`)**: Verifies live PostgreSQL (`SELECT 1`) and Redis (`PING`) connectivity, returning HTTP `503` when either dependency is unavailable.
+- **Readiness Probe (`GET /health/ready`)**: Verifies live PostgreSQL (`SELECT 1`) and Redis (`PING`) connectivity, plus conditional Cloudflare R2 `head_bucket` health (`checks.storage`) when `ENVIRONMENT=production`, `STORAGE_BACKEND=r2`, and `R2_FALLBACK_ENABLED=false`, returning HTTP `503` when any required dependency is unavailable. Compose mounts a shared `hf-cache` volume at `/home/appuser/.cache` for writable HuggingFace/PyTorch model caching across `backend` and `celery`.
 
 ---
 

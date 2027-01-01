@@ -122,7 +122,7 @@ def execute_ingestion_status_update(
 async def update_contract_ingestion_state(
     contract_id: str,
     ingestion_status: str,
-    task_id: Optional[str] = None,
+    task_id: Any = _UNSET,
     ingestion_error: Optional[str] = None,
 ) -> None:
     """Persist ingestion_status, task_id, ingestion_error, and updated timestamp for a contract."""

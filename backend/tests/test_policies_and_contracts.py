@@ -368,7 +368,8 @@ async def test_upload_streams_size_limit_returns_task_id_and_fails_on_broker_and
     body = resp_ok.json()
     assert body["task_id"] == "celery-task-xyz-999"
     assert body["ingestion_status"] == "queued"
-    mock_update_state.assert_awaited_once()
+    assert mock_update_state.await_count == 2
+    assert mock_update_state.await_args_list[-1].kwargs["task_id"] == "celery-task-xyz-999"
 
     # 4. Both Celery broker AND local fallback failing -> fail closed 503
     with patch("src.backend.app.routes.contracts.save_contract", side_effect=fake_save_contract), \
@@ -485,3 +486,114 @@ async def test_task_status_enforces_tenant_and_policies_are_org_scoped():
         resp_put = client.put("/policies/5", json=valid_payload, headers=ADMIN_HEADERS)
         assert resp_put.status_code == 200
         assert mock_update.call_args.kwargs["org_id"] == "11111111-1111-1111-1111-111111111111"
+
+
+@pytest.mark.anyio
+async def test_duplicate_policy_returns_409_and_rolls_back():
+    import psycopg2
+    from src.backend.app.services.policies import DuplicatePolicyError, create_policy
+
+    mock_cursor = MagicMock()
+    mock_cursor.execute.side_effect = psycopg2.errors.UniqueViolation("duplicate key value violates unique constraint")
+    mock_conn = MagicMock()
+    mock_conn.cursor.return_value = mock_cursor
+
+    with patch("src.backend.app.services.policies.get_db_connection", return_value=mock_conn), \
+         patch("src.backend.app.services.policies.release_db_connection"):
+        with pytest.raises(DuplicatePolicyError, match="already exists"):
+            await create_policy("Corporate MSA", [], org_id="11111111-1111-1111-1111-111111111111")
+        mock_conn.rollback.assert_called_once()
+
+    with patch(
+        "src.backend.app.routes.policies.create_policy",
+        new_callable=AsyncMock,
+        side_effect=DuplicatePolicyError("A policy with this name already exists in this organization"),
+    ):
+        resp = client.post(
+            "/policies/",
+            json={"name": "Corporate MSA", "rules": []},
+            headers=ADMIN_HEADERS,
+        )
+        assert resp.status_code == 409
+        assert "already exists" in resp.json()["detail"]
+
+
+def test_empty_upload_returns_400_and_deleted_contract_returns_404():
+    # 1. Empty 0-byte upload rejected with 400
+    resp_empty = client.post(
+        "/contracts/upload",
+        files={"file": ("empty.txt", b"", "text/plain")},
+        headers=USER_HEADERS,
+    )
+    assert resp_empty.status_code == 400
+    assert resp_empty.json()["detail"] == "Uploaded file is empty"
+
+    # 2. Missing/deleted contract returns 404 instead of 403
+    with patch("src.backend.app.services.rbac.check_contract_access", new_callable=AsyncMock, return_value=False), \
+         patch("src.backend.app.services.rbac.contract_exists", new_callable=AsyncMock, return_value=False):
+        resp_missing = client.get(
+            "/contracts/00000000-0000-0000-0000-000000000999",
+            headers=USER_HEADERS,
+        )
+        assert resp_missing.status_code == 404
+        assert resp_missing.json()["detail"] == "Contract not found"
+
+
+@pytest.mark.anyio
+async def test_task_id_persisted_on_upload_and_preserved_during_status_updates():
+    from datetime import datetime, timezone
+    from src.backend.app.models.contracts import ContractResponse
+    from src.backend.app.services.contracts import update_contract_ingestion_state
+    from src.backend.app.services.storage import StorageResult
+
+    # 1. update_contract_ingestion_state without task_id preserves existing task_id
+    executed = []
+    mock_cursor = MagicMock()
+    mock_cursor.execute.side_effect = lambda sql, params=None: executed.append((sql, params))
+    mock_conn = MagicMock()
+    mock_conn.cursor.return_value = mock_cursor
+
+    with patch("src.backend.app.services.contracts.get_db_connection", return_value=mock_conn), \
+         patch("src.backend.app.services.contracts.release_db_connection"):
+        await update_contract_ingestion_state("cid-123", "processing")
+
+    assert len(executed) == 1
+    assert "task_id = %s" not in executed[0][0]
+
+    # 2. POST /contracts/upload persists task_id after _enqueue_or_run_ingestion
+    saved_contract = ContractResponse(
+        id="00000000-0000-0000-0000-000000000123",
+        name="sample.txt",
+        file_path="data/contracts/00000000-0000-0000-0000-000000000123.txt",
+        metadata={},
+        created_at=datetime.now(timezone.utc),
+        ingestion_status="pending",
+        task_id=None,
+    )
+    with patch(
+        "src.backend.app.routes.contracts.store_contract_file",
+        return_value=StorageResult(file_path=saved_contract.file_path, backend="local", fallback_used=True),
+    ), \
+         patch("src.backend.app.routes.contracts.save_contract", new_callable=AsyncMock, return_value=saved_contract), \
+         patch(
+             "src.backend.app.routes.contracts._enqueue_or_run_ingestion",
+             new_callable=AsyncMock,
+             return_value=("celery-task-abc", "queued"),
+         ), \
+         patch(
+             "src.backend.app.services.contracts.update_contract_ingestion_state",
+             new_callable=AsyncMock,
+         ) as mock_update_state:
+        resp = client.post(
+            "/contracts/upload",
+            files={"file": ("sample.txt", b"hello contract", "text/plain")},
+            headers=USER_HEADERS,
+        )
+        assert resp.status_code == 200
+        assert resp.json()["task_id"] == "celery-task-abc"
+        mock_update_state.assert_awaited_once_with(
+            saved_contract.id,
+            ingestion_status="queued",
+            task_id="celery-task-abc",
+            ingestion_error=None,
+        )

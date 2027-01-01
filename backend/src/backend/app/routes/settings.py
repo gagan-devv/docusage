@@ -4,6 +4,7 @@ from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 from src.backend.app.services.provider_manager import (
     SUPPORTED_PROVIDERS,
+    delete_provider_settings,
     fetch_ollama_tags,
     save_provider_setting,
     get_active_setting,
@@ -64,3 +65,15 @@ async def update_settings(payload: ProviderSettingRequest, admin: CurrentUser = 
     except Exception:
         logger.exception("Failed to save provider settings")
         raise HTTPException(status_code=500, detail="Failed to save provider settings")
+
+
+@router.delete("/", status_code=204)
+async def delete_settings(admin: CurrentUser = Depends(require_admin)):
+    try:
+        await delete_provider_settings(org_id=admin.org_id)
+        return None
+    except (CircuitOpenError, HTTPException):
+        raise
+    except Exception:
+        logger.exception("Failed to delete provider settings")
+        raise HTTPException(status_code=500, detail="Failed to delete provider settings")

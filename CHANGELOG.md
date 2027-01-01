@@ -9,6 +9,21 @@ and this project adheres to Semantic Versioning.
 
 ---
 
+## [Unreleased] - 2027-01-01 15:18:00 UTC+05:30
+
+### Added
+- **Provider Credential Deletion (`DELETE /settings/`)**: Added `delete_provider_settings()` in `provider_manager.py` and `DELETE /settings/` in `routes/settings.py` returning HTTP `204 No Content` so workspace admins can clear stored provider settings and encrypted API keys.
+
+### Fixed
+- **Duplicate Policy Conflict Handling**: `create_policy()` and `update_policy()` now catch `psycopg2.errors.UniqueViolation`, roll back the failed transaction, and surface `409 Conflict` (`"A policy with this name already exists in this organization"`).
+- **Ingestion `task_id` Persistence**: `upload_contract` and `retry_contract_ingestion` now persist `task_id` to PostgreSQL via `update_contract_ingestion_state`, and `update_contract_ingestion_state` defaults `task_id=_UNSET` so worker status transitions preserve `task_id` for `GET /contracts/tasks/{task_id}`.
+- **Empty Upload & Deleted Contract Responses**: `POST /contracts/upload` rejects 0-byte files with HTTP `400`, and `GET /contracts/{contract_id}` returns HTTP `404` for missing/deleted contracts instead of `403`.
+
+### Security
+- **Local Fallback Storage Encryption at Rest**: Local contract binaries stored under `data/contracts/` are now encrypted at rest with the application's HKDF-derived Fernet cipher (`DOCUSAGE_ENC_V1:` prefix) and transparently decrypted on read, download streaming, and R2 migration (with backward-compatible plaintext read fallback).
+
+---
+
 ## [Unreleased] - 2026-12-15 11:08:00 UTC+05:30
 
 ### Changed

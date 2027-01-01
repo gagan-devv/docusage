@@ -33,6 +33,28 @@ async def get_user_priority(org_id: str, user_id: str) -> int:
     finally:
         release_db_connection(conn)
 
+async def contract_exists(contract_id: str) -> bool:
+    """Return True if a contract with the given UUID exists in the database."""
+    try:
+        import uuid
+        valid_uuid = str(uuid.UUID(str(contract_id)))
+    except (ValueError, AttributeError):
+        return False
+
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, org_id, created_by_user_id, access_scope FROM contracts WHERE id = %s",
+            (valid_uuid,),
+        )
+        row = cursor.fetchone()
+        cursor.close()
+        return row is not None
+    finally:
+        release_db_connection(conn)
+
+
 async def check_contract_access(user: CurrentUser, contract_id: str, required_level: str = "view") -> bool:
     """
     Evaluates: Can user view or modify the contract?
