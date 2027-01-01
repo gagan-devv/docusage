@@ -212,9 +212,11 @@ def test_retry_ingestion_endpoint_rbac_and_state_reset():
         assert body["ingestion_error"] is None
         assert body["task_id"] == "retry-task-123"
         mock_task.delay.assert_called_once_with(contract_id, "data/contracts/vendor.pdf")
-        assert mock_update.await_count == 1
+        assert mock_update.await_count == 2
+        assert mock_update.await_args_list[-1].kwargs.get("task_id") == "retry-task-123"
         assert call_order[0] == ("update", "queued")
         assert call_order[1][0] == "delay"
+        assert call_order[2] == ("update", "queued")
 
         # 4. 409 Conflict when contract is already 'queued' or 'processing'
         for active_status in ("queued", "processing"):

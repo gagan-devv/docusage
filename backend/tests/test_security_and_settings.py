@@ -337,3 +337,33 @@ async def test_save_provider_setting_validates_provider_and_allows_clearing_key(
         assert "sensitive internal db connection string" not in resp_500.json()["detail"]
 
 
+@pytest.mark.anyio
+async def test_delete_settings_endpoint_and_service(monkeypatch):
+    from unittest.mock import MagicMock
+    import src.backend.app.services.provider_manager as pm_mod
+
+    # 1. Service deletes org-scoped user_settings rows
+    executed = []
+    mock_cursor = MagicMock()
+    mock_cursor.rowcount = 1
+    mock_cursor.execute.side_effect = lambda sql, params=None: executed.append((sql, params))
+    mock_conn = MagicMock()
+    mock_conn.cursor.return_value = mock_cursor
+    monkeypatch.setattr(pm_mod, "get_db_connection", lambda: mock_conn)
+    monkeypatch.setattr(pm_mod, "release_db_connection", lambda conn: None)
+
+    deleted = await pm_mod.delete_provider_settings(org_id="11111111-1111-1111-1111-111111111111")
+    assert deleted == 1
+    assert "DELETE FROM user_settings WHERE org_id = %s" in executed[0][0]
+    mock_conn.commit.assert_called_once()
+
+    # 2. Route enforces auth/admin and returns 204
+    assert client.delete("/settings/").status_code == 401
+    assert client.delete("/settings/", headers=USER_HEADERS).status_code == 403
+
+    with patch("src.backend.app.routes.settings.delete_provider_settings", new_callable=AsyncMock, return_value=1) as mock_del:
+        resp = client.delete("/settings/", headers=ADMIN_HEADERS)
+        assert resp.status_code == 204
+        mock_del.assert_awaited_once_with(org_id="11111111-1111-1111-1111-111111111111")
+
+

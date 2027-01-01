@@ -18,6 +18,12 @@ from src.backend.app.services.circuit_breaker import (
     is_rate_limit_exceeded_error,
 )
 from src.backend.app.utils.db import get_db_connection, release_db_connection
+from src.backend.app.utils.security import (
+    CredentialDecryptionError,
+    decrypt_bytes,
+    encrypt_bytes,
+    is_encrypted_bytes,
+)
 
 logger = logging.getLogger("docusage.storage")
 
@@ -241,7 +247,11 @@ def store_contract_file(
     try:
         os.makedirs(LOCAL_CONTRACTS_DIR, exist_ok=True)
         local_rel_path = f"{LOCAL_CONTRACTS_DIR}/{contract_id}{ext}"
-        shutil.copyfile(temp_file_path, local_rel_path)
+        with open(temp_file_path, "rb") as src_f:
+            plaintext = src_f.read()
+        encrypted = encrypt_bytes(plaintext)
+        with open(local_rel_path, "wb") as dst_f:
+            dst_f.write(encrypted)
     except OSError as exc:
         logger.error("Local contract storage failed for %s: %s", contract_id, exc)
         raise StorageError(f"Failed to store contract locally: {exc}") from exc
@@ -285,6 +295,25 @@ def materialize_contract_for_reading(file_path: str) -> Iterator[str]:
         return
 
     target = resolve_local_contract_path(file_path)
+    if target.is_file():
+        raw = target.read_bytes()
+        if is_encrypted_bytes(raw):
+            try:
+                plaintext = decrypt_bytes(raw)
+            except CredentialDecryptionError as exc:
+                raise StorageError(f"Failed to decrypt local contract {file_path}: {exc}") from exc
+            ext = target.suffix or ".bin"
+            tmp = tempfile.NamedTemporaryFile(suffix=ext, delete=False)
+            tmp_path = tmp.name
+            try:
+                tmp.write(plaintext)
+            finally:
+                tmp.close()
+            try:
+                yield tmp_path
+            finally:
+                Path(tmp_path).unlink(missing_ok=True)
+            return
     yield str(target)
 
 
@@ -326,15 +355,17 @@ def open_contract_stream(file_path: str) -> tuple[Iterator[bytes], Optional[int]
     if not target.is_file():
         raise StorageNotFoundError(f"Local contract file not found: {file_path}")
 
-    size = target.stat().st_size
+    raw = target.read_bytes()
+    try:
+        plaintext = decrypt_bytes(raw)
+    except CredentialDecryptionError as exc:
+        raise StorageError(f"Failed to decrypt local contract {file_path}: {exc}") from exc
+
+    size = len(plaintext)
 
     def _local_chunks() -> Iterator[bytes]:
-        with open(target, "rb") as f:
-            while True:
-                chunk = f.read(STREAM_CHUNK_SIZE)
-                if not chunk:
-                    break
-                yield chunk
+        for offset in range(0, size, STREAM_CHUNK_SIZE):
+            yield plaintext[offset : offset + STREAM_CHUNK_SIZE]
 
     return _local_chunks(), size
 
@@ -430,10 +461,22 @@ def migrate_local_contracts_to_r2(dry_run: bool = False, limit: int = 100) -> Mi
                 summary.details.append({"id": cid, "status": "dry_run", "from": local_path, "to": r2_uri})
                 continue
 
+            tmp_upload_path: Optional[str] = None
             try:
                 assert client is not None
+                upload_source = str(target)
+                raw = target.read_bytes()
+                if is_encrypted_bytes(raw):
+                    plaintext = decrypt_bytes(raw)
+                    tmp = tempfile.NamedTemporaryFile(suffix=ext or ".bin", delete=False)
+                    tmp_upload_path = tmp.name
+                    try:
+                        tmp.write(plaintext)
+                    finally:
+                        tmp.close()
+                    upload_source = tmp_upload_path
                 client.upload_file(
-                    str(target),
+                    upload_source,
                     settings.r2_bucket_name,
                     object_key,
                     ExtraArgs={"ContentType": content_type_for_extension(ext)},
@@ -458,6 +501,9 @@ def migrate_local_contracts_to_r2(dry_run: bool = False, limit: int = 100) -> Mi
                 summary.failed += 1
                 summary.details.append({"id": cid, "status": "failed", "error": str(exc)})
                 continue
+            finally:
+                if tmp_upload_path:
+                    Path(tmp_upload_path).unlink(missing_ok=True)
 
             target.unlink(missing_ok=True)
             summary.migrated += 1

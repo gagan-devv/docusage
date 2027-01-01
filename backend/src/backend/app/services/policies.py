@@ -1,7 +1,12 @@
 import json
 from typing import List, Optional, Dict, Any
+import psycopg2
 from src.backend.app.utils.db import get_db_connection, release_db_connection
 from src.backend.app.models.policies import PolicyResponse
+
+
+class DuplicatePolicyError(Exception):
+    """Raised when creating or renaming a policy collides with an existing policy in the org."""
 
 def _row_to_policy(row) -> PolicyResponse:
     rules = row[2] if isinstance(row[2], list) else json.loads(row[2]) if row[2] else []
@@ -25,6 +30,14 @@ async def create_policy(
         conn.commit()
         cursor.close()
         return _row_to_policy(row)
+    except psycopg2.errors.UniqueViolation as exc:
+        conn.rollback()
+        raise DuplicatePolicyError(
+            "A policy with this name already exists in this organization"
+        ) from exc
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         release_db_connection(conn)
 
@@ -69,6 +82,14 @@ async def update_policy(
         conn.commit()
         cursor.close()
         return _row_to_policy(row) if row else None
+    except psycopg2.errors.UniqueViolation as exc:
+        conn.rollback()
+        raise DuplicatePolicyError(
+            "A policy with this name already exists in this organization"
+        ) from exc
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         release_db_connection(conn)
 

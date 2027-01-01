@@ -68,3 +68,31 @@ def mask_api_key(raw_key: str) -> str:
     prefix = raw_key[:7] if raw_key.startswith("sk-") else raw_key[:3]
     suffix = raw_key[-4:]
     return f"{prefix}••••••••{suffix}"
+
+
+LOCAL_FILE_ENC_PREFIX = b"DOCUSAGE_ENC_V1:"
+
+
+def is_encrypted_bytes(data: bytes) -> bool:
+    """Return True if byte payload carries the Docusage local-encryption header."""
+    return data.startswith(LOCAL_FILE_ENC_PREFIX)
+
+
+def encrypt_bytes(data: bytes) -> bytes:
+    """Encrypt raw file bytes at rest using the application's Fernet cipher."""
+    cipher = get_fernet_cipher()
+    return LOCAL_FILE_ENC_PREFIX + cipher.encrypt(data)
+
+
+def decrypt_bytes(data: bytes) -> bytes:
+    """Decrypt bytes encrypted by encrypt_bytes; pass through legacy plaintext bytes."""
+    if not is_encrypted_bytes(data):
+        return data
+    cipher = get_fernet_cipher()
+    token = data[len(LOCAL_FILE_ENC_PREFIX):]
+    try:
+        return cipher.decrypt(token)
+    except InvalidToken as exc:
+        raise CredentialDecryptionError("Failed to decrypt stored file: invalid or tampered token") from exc
+    except Exception as exc:
+        raise CredentialDecryptionError("Failed to decrypt stored file") from exc

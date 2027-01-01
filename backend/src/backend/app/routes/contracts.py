@@ -234,6 +234,12 @@ async def upload_contract(file: UploadFile = File(...), user: CurrentUser = Depe
                     )
                 f.write(chunk)
 
+        if total_size == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded file is empty",
+            )
+
         try:
             storage_result = await asyncio.to_thread(
                 store_contract_file,
@@ -268,6 +274,14 @@ async def upload_contract(file: UploadFile = File(...), user: CurrentUser = Depe
     )
 
     task_id, ingestion_status = await _enqueue_or_run_ingestion(contract.id, file_path)
+    if task_id is not None:
+        from src.backend.app.services.contracts import update_contract_ingestion_state
+        await update_contract_ingestion_state(
+            contract.id,
+            ingestion_status=ingestion_status,
+            task_id=task_id,
+            ingestion_error=None,
+        )
 
     contract.task_id = task_id
     contract.ingestion_status = ingestion_status
@@ -308,7 +322,15 @@ async def get_task_status(task_id: str, user: CurrentUser = Depends(get_current_
         return {"task_id": task_id, "status": "UNKNOWN", "error": str(e)}
 
 @router.get("/{contract_id}", response_model=ContractResponse)
-async def get_contract_by_id(contract_id: str = Depends(get_accessible_contract_id)):
+async def get_contract_by_id(contract_id: str, user: CurrentUser = Depends(get_current_user)):
+    from src.backend.app.services.rbac import check_contract_access, contract_exists
+    if not await check_contract_access(user, contract_id, required_level="view"):
+        if not await contract_exists(contract_id):
+            raise HTTPException(status_code=404, detail="Contract not found")
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: Insufficient seniority priority or access permissions",
+        )
     contract = await get_contract(contract_id)
     if not contract:
         raise HTTPException(status_code=404, detail="Contract not found")
@@ -328,6 +350,14 @@ async def retry_contract_ingestion(contract_id: str = Depends(get_editable_contr
         )
 
     task_id, ingestion_status = await _enqueue_or_run_ingestion(contract.id, contract.file_path)
+    if task_id is not None:
+        from src.backend.app.services.contracts import update_contract_ingestion_state
+        await update_contract_ingestion_state(
+            contract.id,
+            ingestion_status=ingestion_status,
+            task_id=task_id,
+            ingestion_error=None,
+        )
 
     updated = await get_contract(contract.id)
     if updated:

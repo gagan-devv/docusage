@@ -2,6 +2,7 @@ from fastapi import APIRouter, HTTPException, Query, Depends
 from typing import List
 from src.backend.app.models.policies import PolicyCreate, PolicyResponse
 from src.backend.app.services.policies import (
+    DuplicatePolicyError,
     create_policy,
     get_policy,
     update_policy,
@@ -15,11 +16,14 @@ router = APIRouter()
 
 @router.post("/", response_model=PolicyResponse, status_code=201)
 async def create_new_policy(policy: PolicyCreate, admin: CurrentUser = Depends(require_admin)):
-    return await create_policy(
-        name=policy.name,
-        rules=[r.model_dump() for r in policy.rules],
-        org_id=admin.org_id,
-    )
+    try:
+        return await create_policy(
+            name=policy.name,
+            rules=[r.model_dump() for r in policy.rules],
+            org_id=admin.org_id,
+        )
+    except DuplicatePolicyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 @router.get("/", response_model=List[PolicyResponse])
 async def get_all_policies(
@@ -42,12 +46,15 @@ async def update_existing_policy(
     policy: PolicyCreate,
     admin: CurrentUser = Depends(require_admin),
 ):
-    updated = await update_policy(
-        policy_id,
-        name=policy.name,
-        rules=[r.model_dump() for r in policy.rules],
-        org_id=admin.org_id,
-    )
+    try:
+        updated = await update_policy(
+            policy_id,
+            name=policy.name,
+            rules=[r.model_dump() for r in policy.rules],
+            org_id=admin.org_id,
+        )
+    except DuplicatePolicyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not updated:
         raise HTTPException(status_code=404, detail="Policy not found")
     return updated

@@ -62,7 +62,14 @@ def test_store_contract_file_falls_back_to_local_on_r2_failure(tmp_path, monkeyp
     assert result.file_path == "data/contracts/cid-fallback.pdf"
     assert result.backend == "local"
     assert result.fallback_used is True
-    assert (tmp_path / "data" / "contracts" / "cid-fallback.pdf").read_bytes() == b"pdf-bytes"
+    on_disk = (tmp_path / "data" / "contracts" / "cid-fallback.pdf").read_bytes()
+    assert on_disk != b"pdf-bytes"
+    assert on_disk.startswith(b"DOCUSAGE_ENC_V1:")
+    chunks, size = storage.open_contract_stream(result.file_path)
+    assert size == len(b"pdf-bytes")
+    assert b"".join(chunks) == b"pdf-bytes"
+    with storage.materialize_contract_for_reading(result.file_path) as readable_path:
+        assert Path(readable_path).read_bytes() == b"pdf-bytes"
 
 
 def test_store_contract_file_raises_when_r2_fails_and_fallback_disabled(tmp_path, monkeypatch):
@@ -306,7 +313,7 @@ def test_store_contract_file_local_oserror_raises_storage_error(tmp_path, monkey
         with pytest.raises(storage.StorageError, match="Failed to store contract locally"):
             storage.store_contract_file("cid-perm", ".pdf", str(src_file))
 
-    with patch("src.backend.app.services.storage.shutil.copyfile", side_effect=OSError("No space left")):
+    with patch("builtins.open", side_effect=OSError("No space left")):
         with pytest.raises(storage.StorageError, match="Failed to store contract locally"):
             storage.store_contract_file("cid-disk", ".pdf", str(src_file))
 
@@ -361,3 +368,46 @@ def test_readiness_check_includes_r2_storage_in_production(monkeypatch):
         "status": "unhealthy",
         "checks": {"postgres": "ok", "redis": "ok", "storage": "error"},
     }
+
+
+def test_local_storage_decrypts_legacy_plaintext_and_migrates_decrypted_bytes(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _configure_r2(monkeypatch, enabled=True, fallback=True)
+
+    # Legacy plaintext file still reads and streams cleanly
+    legacy_file = tmp_path / "data" / "contracts" / "legacy.txt"
+    legacy_file.parent.mkdir(parents=True, exist_ok=True)
+    legacy_file.write_bytes(b"legacy plaintext")
+
+    chunks, size = storage.open_contract_stream("data/contracts/legacy.txt")
+    assert size == len(b"legacy plaintext")
+    assert b"".join(chunks) == b"legacy plaintext"
+
+    # Encrypted file migrates to R2 as decrypted plaintext
+    src_file = tmp_path / "enc.txt"
+    src_file.write_bytes(b"secret contract body")
+    with patch.object(storage, "get_r2_client", side_effect=ConnectionError("R2 down")):
+        stored = storage.store_contract_file("cid-enc-mig", ".txt", str(src_file))
+    assert (tmp_path / stored.file_path).read_bytes().startswith(b"DOCUSAGE_ENC_V1:")
+
+    uploaded_payloads = []
+    mock_client = MagicMock()
+    mock_client.head_bucket.return_value = {}
+
+    def fake_upload(local_src, bucket, key, ExtraArgs=None):
+        uploaded_payloads.append(Path(local_src).read_bytes())
+
+    mock_client.upload_file.side_effect = fake_upload
+
+    mock_cursor = MagicMock()
+    mock_cursor.fetchall.return_value = [("cid-enc-mig", stored.file_path, {})]
+    mock_conn = MagicMock()
+    mock_conn.cursor.return_value = mock_cursor
+
+    with patch.object(storage, "get_r2_client", return_value=mock_client), \
+         patch.object(storage, "get_db_connection", return_value=mock_conn), \
+         patch.object(storage, "release_db_connection"):
+        summary = storage.migrate_local_contracts_to_r2()
+
+    assert summary.migrated == 1
+    assert uploaded_payloads == [b"secret contract body"]
