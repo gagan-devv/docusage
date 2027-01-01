@@ -2,6 +2,7 @@ import json
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from celery.exceptions import SoftTimeLimitExceeded
 from fastapi.testclient import TestClient
 import pytest
 
@@ -10,7 +11,11 @@ from src.backend.app.models.contracts import ContractResponse
 from src.backend.app.routes.auth import get_current_user
 from src.backend.app.services.contracts import _row_to_contract, update_contract_ingestion_state
 from src.backend.app.services.rbac import CurrentUser
-from src.backend.worker.tasks import ingest_contract_with_parents
+from src.backend.worker.tasks import (
+    INGESTION_TIMEOUT_ERROR,
+    ingest_contract_task,
+    ingest_contract_with_parents,
+)
 
 
 def _make_user(is_admin: bool = False) -> CurrentUser:
@@ -238,3 +243,62 @@ def test_retry_ingestion_endpoint_rbac_and_state_reset():
         assert statuses == ["queued", "failed"]
     finally:
         app.dependency_overrides.clear()
+
+
+def test_ingest_contract_task_handles_soft_time_limit_exceeded(tmp_path, monkeypatch):
+    assert ingest_contract_task.soft_time_limit == 540
+    assert ingest_contract_task.time_limit == 600
+
+    monkeypatch.chdir(tmp_path)
+    contracts_dir = tmp_path / "data" / "contracts"
+    contracts_dir.mkdir(parents=True)
+    contract_file = contracts_dir / "slow.txt"
+    contract_file.write_text("1. TERM\nThis agreement lasts one year.", encoding="utf-8")
+
+    executed_queries = []
+    mock_cursor = MagicMock()
+    mock_cursor.execute.side_effect = lambda sql, params=None: executed_queries.append((sql.strip(), params))
+
+    mock_conn = MagicMock()
+    mock_conn.cursor.return_value = mock_cursor
+
+    with patch("src.backend.worker.tasks.get_db_connection", return_value=mock_conn), \
+         patch("src.backend.worker.tasks.release_db_connection"), \
+         patch("src.backend.worker.tasks.generate_embeddings", side_effect=SoftTimeLimitExceeded()):
+        with pytest.raises(SoftTimeLimitExceeded):
+            ingest_contract_task("contract-timeout-1", str(contract_file))
+
+    status_calls = [
+        params for sql, params in executed_queries
+        if "UPDATE CONTRACTS" in sql.upper() and "INGESTION_STATUS" in sql.upper()
+    ]
+    assert len(status_calls) >= 2
+    assert status_calls[0][0] == "processing"
+    assert status_calls[-1][0] == "failed"
+    assert status_calls[-1][1] == INGESTION_TIMEOUT_ERROR
+    assert status_calls[-1][1] == (
+        "Contract ingestion timed out while indexing or downloading embedding models. Please retry."
+    )
+
+
+def test_ingest_contract_task_direct_soft_time_limit_marks_failed():
+    executed_queries = []
+    mock_cursor = MagicMock()
+    mock_cursor.execute.side_effect = lambda sql, params=None: executed_queries.append((sql.strip(), params))
+
+    mock_conn = MagicMock()
+    mock_conn.cursor.return_value = mock_cursor
+
+    with patch("src.backend.worker.tasks.get_db_connection", return_value=mock_conn), \
+         patch("src.backend.worker.tasks.release_db_connection"), \
+         patch("src.backend.worker.tasks.ingest_contract_with_parents", side_effect=SoftTimeLimitExceeded()):
+        with pytest.raises(SoftTimeLimitExceeded):
+            ingest_contract_task("contract-timeout-2", "data/contracts/slow.txt")
+
+    status_calls = [
+        params for sql, params in executed_queries
+        if "UPDATE CONTRACTS" in sql.upper() and "INGESTION_STATUS" in sql.upper()
+    ]
+    assert len(status_calls) == 1
+    assert status_calls[0][0] == "failed"
+    assert status_calls[0][1] == INGESTION_TIMEOUT_ERROR

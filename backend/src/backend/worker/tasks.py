@@ -2,6 +2,7 @@ import json
 import logging
 import os
 from typing import Any, Optional
+from celery.exceptions import SoftTimeLimitExceeded
 from src.backend.worker.celery_app import celery_app
 from src.backend.app.config import settings
 from src.backend.app.services.contracts import execute_ingestion_status_update
@@ -17,6 +18,29 @@ from src.backend.app.services.rag import generate_embeddings
 from src.backend.app.utils.db import get_db_connection, release_db_connection
 
 logger = logging.getLogger("docusage.worker")
+
+INGESTION_TIMEOUT_ERROR = (
+    "Contract ingestion timed out while indexing or downloading embedding models. Please retry."
+)
+
+
+def _mark_failed(contract_id: Any, error_message: str, conn: Any = None) -> None:
+    """Persist ingestion_status='failed' with a concrete error message."""
+    owns_conn = conn is None
+    try:
+        if conn is None:
+            conn = get_db_connection()
+        else:
+            conn.rollback()
+        err_cursor = conn.cursor()
+        execute_ingestion_status_update(err_cursor, contract_id, "failed", ingestion_error=error_message)
+        conn.commit()
+        err_cursor.close()
+    except Exception as status_err:
+        logger.error(f"Failed to update ingestion_status='failed' for {contract_id}: {status_err}")
+    finally:
+        if owns_conn and conn is not None:
+            release_db_connection(conn)
 
 
 def _mark_processing(contract_id: Any) -> None:
@@ -196,20 +220,14 @@ def ingest_contract_with_parents(
         conn.commit()
         cursor.close()
         return len(child_chunks)
+    except SoftTimeLimitExceeded:
+        logger.error(f"Ingestion timed out for contract {contract_id}")
+        _mark_failed(contract_id, INGESTION_TIMEOUT_ERROR, conn=conn)
+        raise
     except Exception as e:
         logger.error(f"Ingestion failed for contract {contract_id}: {e}")
         error_message = str(e).strip() or type(e).__name__
-        try:
-            if conn is None:
-                conn = get_db_connection()
-            else:
-                conn.rollback()
-            err_cursor = conn.cursor()
-            execute_ingestion_status_update(err_cursor, contract_id, "failed", ingestion_error=error_message)
-            conn.commit()
-            err_cursor.close()
-        except Exception as status_err:
-            logger.error(f"Failed to update ingestion_status='failed' for {contract_id}: {status_err}")
+        _mark_failed(contract_id, error_message, conn=conn)
         raise
     finally:
         if conn is not None:
@@ -219,9 +237,16 @@ def ingest_contract_with_parents(
     autoretry_for=(StorageTransientError,),
     retry_backoff=True,
     max_retries=3,
+    soft_time_limit=540,
+    time_limit=600,
 )
 def ingest_contract_task(contract_id: Any, file_path: str) -> int:
-    return ingest_contract_with_parents(contract_id, file_path)
+    try:
+        return ingest_contract_with_parents(contract_id, file_path)
+    except SoftTimeLimitExceeded:
+        logger.error("Celery soft time limit exceeded for contract %s", contract_id)
+        _mark_failed(contract_id, INGESTION_TIMEOUT_ERROR)
+        raise
 
 
 @celery_app.task(

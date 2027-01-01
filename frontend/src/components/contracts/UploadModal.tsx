@@ -32,9 +32,20 @@ export const UploadModal: React.FC<UploadModalProps> = ({ isOpen, onClose, onUpl
       onUploadSuccess(uploaded);
       onClose();
     } catch (err: any) {
-      setError(err.message || "Failed to upload document");
+      const rawMsg = err?.message || "";
+      const isNetworkError =
+        /failed to fetch|networkerror|network error|load failed/i.test(rawMsg) ||
+        (err?.name === "TypeError" && /fetch/i.test(rawMsg));
+      setError(
+        isNetworkError
+          ? "Unable to reach upload server or storage service. Please check your connection and try again."
+          : rawMsg || "Failed to upload document"
+      );
     } finally {
       setUploading(false);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
     }
   };
 
@@ -111,7 +122,10 @@ export const UploadModal: React.FC<UploadModalProps> = ({ isOpen, onClose, onUpl
         </div>
 
         {error && (
-          <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-red-600 dark:text-red-400 text-xs flex items-center space-x-2">
+          <div
+            role="alert"
+            className="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-red-600 dark:text-red-400 text-xs flex items-center space-x-2"
+          >
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>{error}</span>
           </div>

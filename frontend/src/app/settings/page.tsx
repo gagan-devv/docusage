@@ -45,24 +45,41 @@ export default function SettingsPage() {
   const loadData = async () => {
     setIsLoading(true);
     try {
-      const [provRes, settingRes] = await Promise.all([
+      const [provResult, settingResult] = await Promise.allSettled([
         api.getProviders(),
         api.getSettings(),
       ]);
-      setProviders(provRes.providers || []);
-      setActiveSetting(settingRes);
 
-      if (settingRes) {
-        setSelectedProviderId(settingRes.provider || "openai");
-        setSelectedLlm(settingRes.selected_llm || "");
-        setSelectedEmbedding(settingRes.selected_embedding || "");
-        if (settingRes.ollama_base_url) {
-          setOllamaUrl(settingRes.ollama_base_url);
+      if (provResult.status === "fulfilled") {
+        setProviders(provResult.value.providers || []);
+      } else {
+        setProviders([]);
+        setStatusMsg({
+          text: provResult.reason?.message || "Failed to load AI provider settings.",
+          type: "error",
+        });
+      }
+
+      if (settingResult.status === "fulfilled") {
+        const settingRes = settingResult.value;
+        setActiveSetting(settingRes);
+        if (settingRes) {
+          setSelectedProviderId(settingRes.provider || "openai");
+          setSelectedLlm(settingRes.selected_llm || "");
+          setSelectedEmbedding(settingRes.selected_embedding || "");
+          if (settingRes.ollama_base_url) {
+            setOllamaUrl(settingRes.ollama_base_url);
+          }
+        }
+      } else {
+        setActiveSetting(null);
+        if (provResult.status === "fulfilled") {
+          setStatusMsg({
+            text: settingResult.reason?.message || "Failed to load AI provider settings.",
+            type: "error",
+          });
         }
       }
-    } catch (err: any) {
-      setProviders([]);
-      setStatusMsg({ text: err?.message || "Failed to load AI provider settings.", type: "error" });
     } finally {
       setIsLoading(false);
     }
@@ -99,7 +116,7 @@ export default function SettingsPage() {
       setStatusMsg({ text: "AI Model configurations saved and encrypted.", type: "success" });
       loadData();
     } catch (err: any) {
-      setStatusMsg({ text: err.message || "Failed to update settings", type: "error" });
+      setStatusMsg({ text: err?.message || "Failed to update settings", type: "error" });
     } finally {
       setIsSaving(false);
     }
@@ -137,23 +154,6 @@ export default function SettingsPage() {
             Configure AI providers, encrypted credential vault, and interface display preferences
           </p>
         </div>
-
-        {statusMsg && (
-          <div
-            className={`p-3.5 rounded-xl flex items-center space-x-2 text-xs ${
-              statusMsg.type === "success"
-                ? "bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300"
-                : "bg-rose-500/10 border border-rose-500/30 text-rose-700 dark:text-rose-300"
-            }`}
-          >
-            {statusMsg.type === "success" ? (
-              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-500" />
-            ) : (
-              <AlertCircle className="w-4 h-4 shrink-0 text-rose-500" />
-            )}
-            <span>{statusMsg.text}</span>
-          </div>
-        )}
 
         {/* Appearance & Theme Preference */}
         <div className="bg-surface border border-border rounded-xl p-5 sm:p-6 space-y-4 shadow-xs">
@@ -344,6 +344,25 @@ export default function SettingsPage() {
               </div>
             )}
           </div>
+
+          {statusMsg && (
+            <div
+              role={statusMsg.type === "error" ? "alert" : "status"}
+              data-testid="settings-status-banner"
+              className={`p-3.5 rounded-xl flex items-center space-x-2 text-xs ${
+                statusMsg.type === "success"
+                  ? "bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300"
+                  : "bg-rose-500/10 border border-rose-500/30 text-rose-700 dark:text-rose-300"
+              }`}
+            >
+              {statusMsg.type === "success" ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-500" />
+              ) : (
+                <AlertCircle className="w-4 h-4 shrink-0 text-rose-500" />
+              )}
+              <span>{statusMsg.text}</span>
+            </div>
+          )}
 
           <div className="flex justify-end pt-3 border-t border-border">
             <button
