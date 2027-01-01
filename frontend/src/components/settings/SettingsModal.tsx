@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
-import { X, ShieldCheck, Key, Cpu, RefreshCw, Eye, EyeOff, CheckCircle2, AlertCircle } from "lucide-react";
+import { X, ShieldCheck, Key, Cpu, RefreshCw, Eye, EyeOff, CheckCircle2, AlertCircle, Trash2 } from "lucide-react";
 import { api } from "@/lib/api";
 import { ModelProvider, UserSetting, OllamaModelTag } from "@/types";
 import { FundingModeBadge } from "./FundingModeBadge";
@@ -29,6 +29,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
 
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isSaving, setIsSaving] = useState<boolean>(false);
+  const [isDeleting, setIsDeleting] = useState<boolean>(false);
+  const [confirmDelete, setConfirmDelete] = useState<boolean>(false);
   const [statusMsg, setStatusMsg] = useState<{ text: string; type: "success" | "error" } | null>(null);
 
   const loadData = async () => {
@@ -132,6 +134,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
       });
       setActiveSetting(updated);
       setApiKey("");
+      setConfirmDelete(false);
       setStatusMsg({ text: "Model configuration & encrypted credentials saved successfully!", type: "success" });
       setTimeout(() => {
         onClose();
@@ -140,6 +143,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
       setStatusMsg({ text: e?.message || "Failed to save settings.", type: "error" });
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    setIsDeleting(true);
+    setStatusMsg(null);
+    try {
+      await api.deleteSettings();
+      setApiKey("");
+      setConfirmDelete(false);
+      setActiveSetting(null);
+      setStatusMsg({ text: "Stored provider credentials and settings deleted.", type: "success" });
+      await loadData();
+    } catch (e: any) {
+      setStatusMsg({ text: e?.message || "Failed to delete provider credentials.", type: "error" });
+    } finally {
+      setIsDeleting(false);
     }
   };
 
@@ -378,6 +398,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
             {activeSetting?.provider ? `Active: ${activeSetting.provider.toUpperCase()} (${activeSetting.selected_llm})` : "Default: LOCAL"}
           </span>
           <div className="flex items-center space-x-2">
+            {activeSetting && !confirmDelete && (
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(true)}
+                disabled={isSaving || isDeleting}
+                className="inline-flex items-center space-x-1 px-3 py-1.5 rounded border border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 font-medium transition-colors disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Clear Credentials</span>
+              </button>
+            )}
+            {activeSetting && confirmDelete && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleDelete}
+                  disabled={isDeleting || isSaving}
+                  className="inline-flex items-center space-x-1 px-3 py-1.5 rounded bg-rose-600 hover:bg-rose-700 text-white font-medium transition-colors disabled:opacity-50"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>{isDeleting ? "Deleting..." : "Confirm Delete"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(false)}
+                  disabled={isDeleting}
+                  className="px-2.5 py-1.5 rounded text-foreground-muted hover:text-foreground transition-colors disabled:opacity-50"
+                >
+                  Keep
+                </button>
+              </>
+            )}
             <button
               onClick={onClose}
               className="px-3 py-1.5 rounded text-foreground-muted hover:text-foreground transition-colors"
@@ -386,7 +438,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
             </button>
             <button
               onClick={handleSave}
-              disabled={isSaving}
+              disabled={isSaving || isDeleting}
               className="px-4 py-1.5 rounded bg-foreground text-canvas font-medium transition-colors shadow-sm disabled:opacity-50 hover:opacity-90"
             >
               {isSaving ? "Encrypting & Saving..." : "Save & Apply Settings"}

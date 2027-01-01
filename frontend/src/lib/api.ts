@@ -350,6 +350,12 @@ export const api = {
     });
   },
 
+  async deleteSettings(): Promise<void> {
+    return fetchJson("/settings/", {
+      method: "DELETE",
+    });
+  },
+
   // Organization Administration & RBAC
   async getOrgRoles(): Promise<{ roles: OrgRole[] }> {
     return fetchJson("/admin/org/roles");
