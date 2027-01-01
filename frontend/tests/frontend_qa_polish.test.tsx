@@ -241,4 +241,133 @@ describe("Frontend QA Polish", () => {
 
     fetchSpy.mockRestore();
   });
+
+  it("deletes provider credentials from /settings with confirmation", async () => {
+    router.get("/settings/providers", { status: 200, json: PROVIDERS_FIXTURE });
+    router.get("/settings/", {
+      status: 200,
+      json: {
+        provider: "openai",
+        selected_llm: "gpt-4o",
+        selected_embedding: "text-embedding-3-small",
+        has_api_key: true,
+        is_configured: true,
+        status_label: "Ready",
+      },
+    });
+    router.delete("/settings/", { status: 204 });
+
+    render(
+      <ThemeProvider>
+        <SettingsPage />
+      </ThemeProvider>
+    );
+
+    const clearBtn = await screen.findByRole("button", { name: /Clear Credentials/i });
+    fireEvent.click(clearBtn);
+
+    const confirmBtn = await screen.findByRole("button", { name: /Confirm Delete/i });
+    fireEvent.click(confirmBtn);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("settings-status-banner")).toHaveTextContent(
+        /Stored provider credentials and settings deleted/i
+      );
+    });
+    expect(
+      router.requests.filter((r) => r.method === "DELETE" && r.pathname === "/settings/").length
+    ).toBe(1);
+  });
+
+  it("deletes provider credentials from SettingsModal with confirmation", async () => {
+    router.get("/settings/providers", { status: 200, json: PROVIDERS_FIXTURE });
+    router.get("/settings/", {
+      status: 200,
+      json: {
+        provider: "openai",
+        selected_llm: "gpt-4o",
+        selected_embedding: "text-embedding-3-small",
+        has_api_key: true,
+        is_configured: true,
+        status_label: "Ready",
+      },
+    });
+    router.delete("/settings/", { status: 204 });
+
+    render(<SettingsModal isOpen={true} onClose={vi.fn()} />);
+
+    const clearBtn = await screen.findByRole("button", { name: /Clear Credentials/i });
+    fireEvent.click(clearBtn);
+
+    const confirmBtn = await screen.findByRole("button", { name: /Confirm Delete/i });
+    fireEvent.click(confirmBtn);
+
+    await waitFor(() => {
+      expect(screen.getByRole("status")).toHaveTextContent(
+        /Stored provider credentials and settings deleted/i
+      );
+    });
+    expect(
+      router.requests.filter((r) => r.method === "DELETE" && r.pathname === "/settings/").length
+    ).toBe(1);
+  });
+
+  it("gates DecisionDock unless contract ingestion_status is completed", async () => {
+    router.get("/settings/", {
+      status: 200,
+      json: {
+        provider: "openai",
+        selected_llm: "gpt-4o",
+        selected_embedding: "text-embedding-3-small",
+        has_api_key: true,
+        is_configured: true,
+      },
+    });
+    router.get("/policies/", {
+      status: 200,
+      json: [{ id: 10, name: "Default Policy", rules: [] }],
+    });
+    router.get("/contracts/c-polish-1", {
+      status: 200,
+      json: {
+        id: "c-polish-1",
+        name: "MSA.pdf",
+        file_path: "data/contracts/msa.pdf",
+        metadata: { size: 1024, pages: 2 },
+        created_at: "2026-12-20T00:00:00Z",
+        ingestion_status: "pending",
+      },
+    });
+    router.get("/contracts/c-polish-1/clauses", { status: 200, json: [] });
+    router.get("/contracts/c-polish-1/graph/state/contract-c-polish-1-pol10-session", {
+      status: 200,
+      json: {
+        thread_id: "contract-c-polish-1-pol10-session",
+        status: "PAUSED_AT_HUMAN_REVIEW",
+        is_interrupted: true,
+        awaiting_human_decision: true,
+        next_step: ["human_review"],
+        state: {
+          contract_id: "c-polish-1",
+          policy_id: 10,
+          thread_id: "contract-c-polish-1-pol10-session",
+          rules: [],
+          retrieved_clauses: {},
+          crag_findings: [],
+          deviations: [],
+          risk_score: 0,
+          compliance_score: 80,
+          status: "PAUSED_AT_HUMAN_REVIEW",
+          awaiting_human_decision: true,
+          iteration_count: 1,
+          max_iterations: 3,
+        },
+      },
+    });
+
+    render(<ContractReviewPage />);
+
+    const approveBtn = await screen.findByRole("button", { name: /Approve Contract/i });
+    expect(approveBtn).toBeDisabled();
+  });
 });

@@ -20,6 +20,7 @@ import {
   Sun,
   Moon,
   Sparkles,
+  Trash2,
 } from "lucide-react";
 
 export default function SettingsPage() {
@@ -40,6 +41,8 @@ export default function SettingsPage() {
 
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isSaving, setIsSaving] = useState<boolean>(false);
+  const [isDeleting, setIsDeleting] = useState<boolean>(false);
+  const [confirmDelete, setConfirmDelete] = useState<boolean>(false);
   const [statusMsg, setStatusMsg] = useState<{ text: string; type: "success" | "error" } | null>(null);
 
   const loadData = async () => {
@@ -114,11 +117,30 @@ export default function SettingsPage() {
         ollama_base_url: selectedProviderId === "ollama" ? ollamaUrl.trim() : undefined,
       });
       setStatusMsg({ text: "AI Model configurations saved and encrypted.", type: "success" });
+      setApiKey("");
+      setConfirmDelete(false);
       loadData();
     } catch (err: any) {
       setStatusMsg({ text: err?.message || "Failed to update settings", type: "error" });
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    setIsDeleting(true);
+    setStatusMsg(null);
+    try {
+      await api.deleteSettings();
+      setApiKey("");
+      setConfirmDelete(false);
+      setActiveSetting(null);
+      setStatusMsg({ text: "Stored provider credentials and settings deleted.", type: "success" });
+      await loadData();
+    } catch (err: any) {
+      setStatusMsg({ text: err?.message || "Failed to delete provider credentials.", type: "error" });
+    } finally {
+      setIsDeleting(false);
     }
   };
 
@@ -364,10 +386,44 @@ export default function SettingsPage() {
             </div>
           )}
 
-          <div className="flex justify-end pt-3 border-t border-border">
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-border">
+            <div>
+              {activeSetting && !confirmDelete && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(true)}
+                  disabled={isSaving || isDeleting}
+                  className="inline-flex items-center space-x-1.5 px-3.5 py-2 min-h-[38px] rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 font-medium text-xs transition-colors disabled:opacity-50"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Clear Credentials</span>
+                </button>
+              )}
+              {activeSetting && confirmDelete && (
+                <div className="flex items-center space-x-2">
+                  <button
+                    type="button"
+                    onClick={handleDelete}
+                    disabled={isDeleting || isSaving}
+                    className="inline-flex items-center space-x-1.5 px-3.5 py-2 min-h-[38px] rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium text-xs transition-colors disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{isDeleting ? "Deleting..." : "Confirm Delete"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(false)}
+                    disabled={isDeleting}
+                    className="px-3 py-2 min-h-[38px] rounded-lg border border-border text-foreground-secondary hover:text-foreground text-xs transition-colors disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+            </div>
             <button
               type="submit"
-              disabled={isSaving}
+              disabled={isSaving || isDeleting}
               className="px-5 py-2 min-h-[38px] rounded-lg bg-foreground text-canvas font-medium text-xs transition-opacity hover:opacity-90 disabled:opacity-50 shadow-xs"
             >
               {isSaving ? "Encrypting & Saving..." : "Save Configuration"}

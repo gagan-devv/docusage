@@ -82,6 +82,7 @@ describe("Phase 5B — Reviewer Workspace, HITL & Fail-Closed Deviations", () =>
         file_path: "data/contracts/msa.pdf",
         metadata: { size: 1024, pages: 2 },
         created_at: "2026-12-14T00:00:00Z",
+        ingestion_status: "completed",
       },
     });
     router.get("/contracts/c-uuid-123/clauses", { status: 200, json: [] });
@@ -233,6 +234,7 @@ describe("Phase 5B — Reviewer Workspace, HITL & Fail-Closed Deviations", () =>
         file_path: "data/contracts/failed.pdf",
         metadata: { size: 1024, pages: 2 },
         created_at: "2026-12-14T00:00:00Z",
+        ingestion_status: "completed",
       },
     });
     router.get("/contracts/c-uuid-123/clauses", { status: 200, json: [] });
